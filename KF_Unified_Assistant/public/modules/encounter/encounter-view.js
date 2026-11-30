@@ -37,8 +37,13 @@
     ["token-29", "Token 29", "httpssteamusercontentaakamaihdnetugc159373289066078412246415D2EB9E78B9BCE62F168752E882B6821C3806.png"],
     ["token-blood", "血液", "httpssteamusercontentaakamaihdnetugc121471199374279135890AFE0D6E4BBFE4427554C0AF999D31C14D91B1E7.png"],
     ["token-knighteater-berserk", "首要目标", "httpssteamusercontentaakamaihdnetugc10792521070176964E460F00E6C698AFEB4F862A2B09A8B61D30EB2CD.png"],
-    ["token-armor", "盔甲", "httpssteamusercontentaakamaihdnetugc10253072582350080078E89257D8FD942C3FA0350726E80F48FC7AEF6B99.png", "square"]
-  ].map(([id, name, file, shape = "round", knightId]) => Object.freeze({ id, name, shape, knightId, src: `/assets/tokens/${file}${id === "monkey" ? "?v=5" : ""}` })));
+    ["token-armor", "盔甲", "httpssteamusercontentaakamaihdnetugc10253072582350080078E89257D8FD942C3FA0350726E80F48FC7AEF6B99.png", "square"],
+    // Clue tokens reuse the four map-delve clue icons (see modules/map/map-view.js CLUES).
+    ["clue-martial", "武艺线索", "红-token.png", "square"],
+    ["clue-errant", "游侠线索", "绿-token.png", "square"],
+    ["clue-historic", "历史线索", "黄-token.png", "square"],
+    ["clue-mystic", "神秘线索", "蓝-token.png", "square"]
+  ].map(([id, name, file, shape = "round", knightId]) => Object.freeze({ id, name, shape, knightId, src: `/assets/tokens/${file}${id === "monkey" ? "?v=5" : id.startsWith("clue-") ? "?v=1" : ""}` })));
   const asset = (source, base = "") => {
     const value = String(source || "");
     if (!value || /^(?:[a-z]+:|\/)/i.test(value)) return value;
