@@ -11,20 +11,20 @@ const OWNER = `kfModuleStorageOwner:${LEGACY_KEY}`;
 const CACHE = 'kfModuleCache:campaign-A:map';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function harness({ entries = [], remote = { round: 8 }, offline = false, syncReply, sharedStorage, pagePath = '/modules/map/' } = {}) {
+async function harness({ entries = [], remote = { round: 8 }, offline = false, syncReply, sharedStorage, pagePath = '/modules/map/', moduleName='map' } = {}) {
   const storage = sharedStorage || new Map([['kfActiveCampaign', 'campaign-A'], ...entries]);
   const location = new URL(pagePath, 'http://example.test');
-  const events = {}, intervals = [], requests = [], appLoads = [], timers = [], stateEvents = [];
+  const events = {}, intervals = [], requests = [], appLoads = [], timers = [], stateEvents = [], controls = [];
   const context = vm.createContext({
     navigator: { onLine: !offline }, location, Uint8Array, URL, URLSearchParams,
     history: { replaceState(_, __, url) { location.href = new URL(url, location).href; } },
     document: {
       body: {
-        dataset: { kfModule: 'map', storageKey: LEGACY_KEY, originalApp: 'app.js' },
-        querySelector() { return null; },
+        dataset: { kfModule: moduleName, storageKey: LEGACY_KEY, originalApp: 'app.js' },
+        querySelector() { return { prepend: node => controls.push(node) }; },
         append(node) { appLoads.push(JSON.parse(storage.get(context.KF_MODULE_BOOTSTRAP.storageKey) || 'null')); node.onload(); },
       },
-      createElement() { return {}; }, addEventListener(name, callback) { events[name] = callback; },
+      querySelector() {return null;}, createElement() { return {}; }, addEventListener(name, callback) { events[name] = callback; },
     },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     fetch: async (url, options) => {
@@ -33,9 +33,10 @@ async function harness({ entries = [], remote = { round: 8 }, offline = false, s
       if (url.includes('campaign-sync')) {
         const body = JSON.parse(options.body); requests.push(body);
         data = syncReply ? syncReply(body) : { revision: 11, state: { modules: { map: remote } } };
+        if(data?.status) return {ok:false,status:data.status,json:async()=>data};
       } else if (url.includes('auth')) data = { user: { id: 'user-A' } };
       else if (url.includes('sheets')) data = { sheets: [] };
-      else data = { campaign: { revision: 10, name: 'A', state: { modules: { map: remote } } } };
+      else data = { campaign: { revision: 10, name: 'A', state: { modules: { [moduleName]: remote } } } };
       return { ok: true, json: async () => data };
     },
     addEventListener(name, callback) { events[name] = callback; },
@@ -45,8 +46,83 @@ async function harness({ entries = [], remote = { round: 8 }, offline = false, s
   context.window = context;
   context.dispatchEvent = event => stateEvents.push(event);
   vm.runInContext(source, context); await tick(); await tick();
-  return { context, storage, events, intervals, requests, appLoads, timers, stateEvents };
+  return { context, storage, events, intervals, requests, appLoads, timers, stateEvents, controls };
 }
+
+function overview(h) {
+  const scope = { window: {}, document: { body: { dataset: {} } }, localStorage: h.context.localStorage };
+  vm.runInNewContext(source, scope);
+  return (campaign = 'campaign-A', user = 'user-A') => Array.from(scope.window.KF_MODULE_BRIDGE.pendingModules(campaign, user));
+}
+
+test('the overview detects edits before the first polling tick and clears them only after acknowledgement', async () => {
+  const h = await harness(), dirty = overview(h);
+  assert.deepEqual(dirty(), []);
+  h.storage.set(KEY, JSON.stringify({ round: 9 }));
+  h.events.pagehide();
+  assert.deepEqual(dirty(), ['地图']);
+  assert.deepEqual(dirty('campaign-B'), []);
+  assert.deepEqual(dirty('campaign-A', 'user-B'), []);
+  h.intervals[0]();
+  assert.deepEqual(dirty(), ['地图']);
+  await tick();
+  assert.deepEqual(dirty(), []);
+});
+
+test('reading a competing map only replaces local edits after a successful fetch', async () => {
+  const remote = { round: 8, threat: 1 };
+  const h = await harness({remote, syncReply: body => body.operations.some(op => op.path === 'modules.map')
+    ? {status:409, mapRevision:10, error:'collision'} : {revision:10}});
+  const local = JSON.stringify({round:8, threat:2});
+  h.storage.set(KEY, local);
+  h.intervals[0](); await tick();
+  const button = h.controls.find(node => node.onclick);
+  assert.equal(button.hidden, false);
+  h.context.prompt = () => '1';
+  h.context.navigator.onLine = false;
+  await button.onclick();
+  assert.equal(h.storage.get(KEY), local);
+  assert.deepEqual(overview(h)(), ['地图']);
+  h.context.navigator.onLine = true;
+  await button.onclick();
+  assert.deepEqual(JSON.parse(h.storage.get(KEY)), remote);
+  assert.equal(button.hidden, true);
+  assert.deepEqual(overview(h)(), []);
+  assert.equal(h.stateEvents.at(-1).detail.threat, 1);
+});
+
+test('consecutive clue edits rebase only on a successful map write',async()=>{
+  let resolve;
+  const h=await harness({syncReply:body=>body.operations.some(o=>o.path==='modules.map')?new Promise(r=>resolve=r):{revision:13}});
+  for(const martial of [1,2]){
+    h.storage.set(KEY,JSON.stringify({round:8,knights:[{sheetId:'squire:bartos',memberType:'squire',clues:{martial}}]}));
+    h.intervals[0]();await tick();
+  }
+  resolve({revision:17,conflicts:[]});await tick();
+  h.timers.shift()();await tick();
+  const second=h.requests.at(-1).operations.find(o=>o.path==='modules.map');
+  assert.equal(second.baseRevision,17);assert.equal(second.value.knights[0].clues.martial,2);
+});
+
+test('permanent errors leave local work intact without automatically retrying rejected data',async()=>{
+  for(const status of [400,409,413]){
+    const h=await harness({syncReply:body=>body.operations.some(o=>o.path==='modules.map')?{status,mapRevision:12,error:'rejected'}:{revision:11}});
+    h.storage.set(KEY,JSON.stringify({round:9}));h.intervals[0]();await tick();
+    assert.equal(h.timers.length,0);
+    assert.equal(JSON.parse(h.storage.get(KEY)).round,9);
+    const reload=await harness({entries:[...h.storage]});
+    assert.equal(reload.appLoads[0].round,9);
+  }
+});
+
+test('a map wheel conflict does not delete an existing encounter on its next load',async()=>{
+  for(const destination of ['aibp',undefined]){
+    const remote={monsterId:'other',phase:'position',scrapes:3};
+    const handoff={id:'wheel',campaignId:'campaign-A',source:'map-wheel',monsterId:'boss',appliedAibp:true,destination};
+    const h=await harness({moduleName:'encounter',remote,entries:[['kfEncounterHandoff:campaign-A',JSON.stringify(handoff)]]});
+    assert.deepEqual(h.appLoads[0],remote);
+  }
+});
 
 test('reload replays unacknowledged local progress instead of overwriting it', async () => {
   const local = JSON.stringify({ round: 12 }), acknowledged = JSON.stringify({ round: 7 });

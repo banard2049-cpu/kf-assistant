@@ -836,6 +836,8 @@
   function readEncounterHandoff() {
     try {
       const handoff = JSON.parse(localStorage.getItem(HANDOFF_KEY) || "null");
+      if (handoff?.destination && handoff.destination !== "encounter") return null;
+      if (handoff?.source === "map-wheel" && !handoff.destination && handoff.appliedAibp) return null;
       return !handoff?.campaignId || handoff.campaignId === campaignId() ? handoff : null;
     } catch {
       return null;
@@ -1453,6 +1455,23 @@
       toast(`导入失败：${error.message}`);
     }
   }
+  window.KF_ENCOUNTER_HANDOFF = (monster, request) => {
+    if (!availableMonsters().some(item => item.id === monster.id) || !monster.encounterLevels?.length) return false;
+    const previous = state;
+    const level = monster.encounterLevels.find(item => item.level === Number(request.level)) || monster.encounterLevels[0];
+    try {
+      state = normalize({ ...blankState(), monsterId: monster.id, level: level.level,
+        encounterType: ["ambush", "special"].includes(request.type) ? request.type : "normal" });
+      renderApp();
+      save(false);
+      return true;
+    } catch (error) {
+      state = previous;
+      renderApp();
+      toast(error.message);
+      return false;
+    }
+  };
   $("#undo").addEventListener("click", undo);
   $("#exportSave").addEventListener("click", exportSave);
   $("#importSave").addEventListener("click", () => $("#importFile").click());

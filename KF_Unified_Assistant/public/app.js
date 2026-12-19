@@ -1,4 +1,5 @@
-import {createJuraPanel} from "./jura.js?v=21";
+import {createJuraPanel} from "./jura.js?v=22";
+import "./modules/module-bridge.js?v=25";
 import {openOfflineOperations} from "./offline-operations.js?v=1";
 
 const monsterLabel = value => window.KFMonsterLabels?.name(value) ?? (typeof value === "string" ? value : value?.name || value?.id || "");
@@ -29,6 +30,7 @@ function notesWithViceEffects(sheet){
 let user=null,sheets=[],trash=[],active=null,state=null,revision=0,canRegister=false,isRegister=false,search="",saveTimer=null,syncing=false,viewMode="overview",gameSettings={leaderSheetId:"",kingdom:"sunken",districts:3,devourDragon:false,fivePlayer:false};
 let campaigns=[],activeCampaign=null,campaignState=null,campaignRevision=0,campaignSyncing=false,campaignSaveTimer=null;
 let sharedSettings={storyMarkers:{},passwords:[],jura:null},sharedSettingsSaveTimer=null,sharedSettingsWrite=null;
+let atomicJura=false;
 let activeSquireSlot=-1;
 const campaignPending=[];
 const knightCatalog=[
@@ -323,7 +325,10 @@ function renderPasswordRecords(){
 function saveSharedSettings(){
   clearTimeout(sharedSettingsSaveTimer);sharedSettingsSaveTimer=null;
   if(sharedSettingsWrite)return sharedSettingsWrite;
-  const ownerId=user?.id,batch=pendingSettings().slice(0,200);
+  const ownerId=user?.id,waiting=pendingSettings().slice(0,200);
+  // Keep a payment separate so a stale balance cannot roll back unrelated edits.
+  const paymentIndex=waiting.findIndex(item=>item.payments);
+  const batch=paymentIndex<0?waiting:waiting.slice(0,paymentIndex||1);
   if(!batch.length||!navigator.onLine)return;
   setSave("保存账号记录中…");
   sharedSettingsWrite=(async()=>{
@@ -334,9 +339,24 @@ function saveSharedSettings(){
       accepted=true;
       if(user?.id!==ownerId)return;
       cacheSharedSettings(restoreSharedSettings(data.settings));
+      if(batch[0].payments)await refreshLists();
       showQueuedSaveState();
     }catch(error){
-      if(user?.id===ownerId)setSave("账号记录等待同步",true);
+      if(user?.id!==ownerId)return;
+      if(error.status===409&&batch[0].payments&&error.data?.rejectedId===batch[0].id){
+        removeLocalOperations("settings",[batch[0].id]);
+        accepted=true;
+        sharedSettings.jura=batch[0].previousJura;
+        toast(error.message);
+        await loadSharedSettings();
+        await refreshLists().catch(warnOfflineError);
+        showQueuedSaveState();
+      }else{
+        setSave("账号记录等待同步",true);
+        if(!accepted&&navigator.onLine&&(!error.status||error.status>=500)){
+          sharedSettingsSaveTimer=setTimeout(saveSharedSettings,5000);
+        }
+      }
     }finally{
       sharedSettingsWrite=null;
       if((accepted||user?.id!==ownerId)&&pendingSettings().length)scheduleSharedSettingsSave();
@@ -348,8 +368,8 @@ function scheduleSharedSettingsSave(){
   clearTimeout(sharedSettingsSaveTimer);
   sharedSettingsSaveTimer=setTimeout(saveSharedSettings,300);
 }
-function queueSharedSettingsSave(section,value,key){
-  enqueueLocalOperation("settings",{section,value,key});
+function queueSharedSettingsSave(section,value,key,extra={}){
+  enqueueLocalOperation("settings",{section,value,key,...extra});
   setSave(navigator.onLine?"保存账号记录中…":"账号记录离线暂存",!navigator.onLine);
   scheduleSharedSettingsSave();
 }
@@ -420,7 +440,7 @@ function sheetOp(sheetId,path,value){
 }
 function adjustSheetGold(sheetId,delta){
   const sheet=sheets.find(item=>item.id===sheetId);if(!sheet)throw new Error("未找到这张骑士记录表。");
-  const current=Number(active===sheetId?state?.gold:sheet.state?.gold)||0;
+  const current=Number(active===sheetId&&viewMode==="edit"?state?.gold:sheet.state?.gold)||0;
   const next=current+Math.trunc(Number(delta));
   if(!Number.isFinite(next)||next<0||next>99999)throw new Error("所选记录表的金钱不足。");
   if(!Number.isInteger(next))throw new Error("所选记录表的金钱必须是 0 或正整数。");
@@ -534,15 +554,34 @@ function renderCampaignSelect(){
   }
 }
 async function loadSession(){
-  const [{user:u},{registration}]=await Promise.all([api("/api/auth/me"),api("/api/config")]);user=u;canRegister=registration;
+  const [{user:u},{registration,atomicJura:supported}]=await Promise.all([api("/api/auth/me"),api("/api/config")]);user=u;canRegister=registration;atomicJura=supported===true;
   if(user)showApp();else showAuth();
 }
 function showAuth(){$("#authView").classList.remove("hidden");$("#appView").classList.add("hidden");$("#authMode").classList.toggle("hidden",!canRegister);$("#authHint").textContent=canRegister?"":"服务器已关闭新用户注册"}
 async function showApp(){$("#authView").classList.add("hidden");$("#appView").classList.remove("hidden");$("#currentUser").textContent=user.username;const linked=typeof location.search==="string"?new URLSearchParams(location.search).get("campaignId"):null;await Promise.all([loadCampaigns(linked),loadSharedSettings()]);migrateLegacyJura();await refreshLists();sync();syncCampaign()}
 async function refreshLists(){
-  const suffix=`&campaignId=${encodeURIComponent(activeCampaign)}`;const [a,b]=await Promise.all([api(`/api/sheets?overview=1${suffix}`),api(`/api/sheets?trash=1${suffix}`)]);sheets=a.sheets;trash=b.sheets;renderLists();
+  const ownerId=user?.id,campaignId=activeCampaign;
+  const suffix=`&campaignId=${encodeURIComponent(campaignId)}`;
+  const [a,b]=await Promise.all([api(`/api/sheets?overview=1${suffix}`),api(`/api/sheets?trash=1${suffix}`)]);
+  if(user?.id!==ownerId||activeCampaign!==campaignId)return;
+  sheets=a.sheets;trash=b.sheets;
+  for(const sheet of sheets){
+    if(!sheet.state)continue;
+    const snapshot=latestSheetSnapshot(ownerId,sheet.id,sheet);
+    sheet.state=snapshot.state;sheet.revision=snapshot.revision;
+    for(const item of pending)if(item.sheetId===sheet.id&&operationOwnedBy(item,ownerId))pathSet(sheet.state,item.path,item.value);
+    for(const item of pendingSettings()){
+      const payment=item.payments?.find(p=>p.sheetId===sheet.id);
+      if(payment)sheet.state.gold=payment.before+payment.delta;
+    }
+  }
+  renderLists();
   if(resumeAvailableOperations("sheet","sheetId",sheets))sync();
   if(active&&!sheets.some(s=>s.id===active)){active=null;state=null}
+  const current=sheets.find(sheet=>sheet.id===active);
+  if(viewMode==="edit"&&current?.state&&current.revision>revision){
+    state=structuredClone(current.state);revision=current.revision;cacheSheet();renderValues();
+  }
   if(viewMode==="overview"||!active)showOverview();
 }
 function renderLists(){
@@ -602,8 +641,8 @@ function hideGameViews(){$$("#mapModule,#encounterModule,#aibpModule").forEach(e
 function showOverview(){
   viewMode="overview";hideGameViews();$("#sheetForm").classList.add("hidden");$("#emptyState").classList.add("hidden");$("#overview").classList.remove("hidden");setActiveModuleNav();
   const virtueNames={bravery:"勇",tenacity:"顽",sagacity:"睿",fortitude:"坚",might:"威",insight:"洞"};
-  $("#overviewGrid").innerHTML=sheets.map(sheet=>{const s=sheet.state||{},story=s.story||[],done=story.reduce((n,c)=>n+(c.quest?1:0)+(c.investigations||[]).filter(i=>i.attempted).length,0);
-    const virtues=Object.entries(s.virtues||{}).map(([k,v])=>`<span title="${k}">${virtueNames[k]||k} <b>${v.value??0}</b></span>`).join("");
+  $("#overviewGrid").innerHTML=sheets.map(sheet=>{const s=sheet.state||{},story=Array.isArray(s.story)?s.story:[],done=story.reduce((n,c)=>n+(c?.quest?1:0)+(Array.isArray(c?.investigations)?c.investigations:[]).filter(i=>i?.attempted).length,0);
+    const virtues=Object.entries(s.virtues||{}).map(([k,v])=>`<span title="${k}">${virtueNames[k]||k} <b>${v?.value??0}</b></span>`).join("");
     const valid=isKnightSheet(sheet),leader=valid&&gameSettings.leaderSheetId===sheet.id;
     return `<article class="overview-card" data-open-sheet="${sheet.id}" tabindex="0"><header><div><small>${esc(s.knight||"未命名身份")}</small><h2>${leader?'<span class="leader-name-mark" aria-label="当前主游戏骑士">♜</span> ':''}${esc(sheet.title||s.knight||"未命名骑士")}</h2>${!valid?'<span class="leader-ribbon">此身份属于侍从，旧档案仅保留数据</span>':""}</div><span class="chapter-badge">${Math.min(5,Math.floor(done/4)+1)} 章</span></header><div class="overview-resources"><span>灾祸 <b>${s.bane??0}</b></span><span>金钱 <b>${s.gold??0}</b></span><span>旁证 <b>${s.leads??0}</b></span><span>叹息 <b>${s.sigh??0}</b></span></div><div class="overview-virtues">${virtues}</div><section class="overview-notes"><strong>笔记</strong><p>${s.notes?esc(s.notes):'<span class="subtle">暂无笔记</span>'}</p></section><footer><span>故事进度 ${done}/20</span><div class="progress"><i style="width:${done/20*100}%"></i></div><button class="button" data-edit-sheet="${sheet.id}">打开记录表</button>${valid&&!leader?`<button class="button leader-button" data-leader-sheet="${sheet.id}">设为主游戏骑士</button>`:""}</footer></article>`}).join("")||'<div class="overview-empty"><div class="crest">♜</div><h2>还没有骑士档案</h2><p>建立第一张记录表，开始你的故事。</p></div>';
   renderEncounterBuilder();
@@ -661,8 +700,8 @@ function renderAIBP(){
 }
 const investigationHasNumber=value=>value!==""&&value!==null&&value!==undefined&&value!==false;
 function talePosition(sheet){
-  const story=sheet?.state?.story||[];let deepest=-1;
-  story.forEach((c,ci)=>{if(c.quest)deepest=Math.max(deepest,ci*4);(c.investigations||[]).forEach((v,ii)=>{if(v.attempted||investigationHasNumber(v.success))deepest=Math.max(deepest,ci*4+ii+1)})});
+  const story=Array.isArray(sheet?.state?.story)?sheet.state.story:[];let deepest=-1;
+  story.forEach((c,ci)=>{if(c?.quest)deepest=Math.max(deepest,ci*4);(Array.isArray(c?.investigations)?c.investigations:[]).forEach((v,ii)=>{if(v?.attempted||investigationHasNumber(v?.success))deepest=Math.max(deepest,ci*4+ii+1)})});
   const row=deepest<0?0:deepest;return {row,chapter:Math.floor(row/4)+1,label:row%4===0?"任务":`调查 ${row%4}`,empty:deepest<0};
 }
 function renderEncounterBuilder(){
@@ -744,7 +783,8 @@ function renderAll(title){
   hideGameViews();$("#overview").classList.add("hidden");$("#emptyState").classList.add("hidden");$("#sheetForm").classList.remove("hidden");$("#sheetTitle").value=title;setActiveModuleNav();
   $("#virtues").innerHTML=virtueMeta.map(([k,cn,en,vice])=>`<div class="virtue"><img class="virtue-icon" src="assets/sheet-icons/${k}.png" alt="" aria-hidden="true"><div class="virtue-name"><strong>${cn} <small>${en}</small></strong><span>${vice.split(" ")[0]} <small class="vice-english">${vice.split(" ")[1]}</small></span></div><input data-path="virtues.${k}.value" type="number" min="-99" max="99"><div class="vice-checks">${[0,1,2,3].map(i=>check(`virtues.${k}.vice.${i}`,"box-check",`${vice} ${i+1}`)).join("")}</div></div>`).join("");
   const chapterRanks=["mob","vassal","king","devil","dragon"].map(key=>[window.KFMonsterLabels?.tier(key)||key,key==="mob"?"MOBS":key.toUpperCase()]);
-  $("#story").innerHTML=state.story.map((c,ci)=>{
+  $("#story").innerHTML=(Array.isArray(state.story)?state.story:[]).map((c,ci)=>{
+    if(!Array.isArray(c?.investigations))return `<p>第 ${ci+1} 章记录不完整，请从备份恢复。</p>`;
     const [rankCn,rankEn]=chapterRanks[ci]||["层级","RANK"];
     return `<div class="chapter"><div class="chapter-rank"><strong>${rankCn}</strong><small>${rankEn}</small><span>层次</span></div><div class="chapter-table"><div class="chapter-head"><span>第${"一二三四五"[ci]}章</span><em>任务</em>${check(`story.${ci}.quest`,"box-check","任务")}</div>${c.investigations.map((v,ii)=>`<div class="investigation"><span>调查 ${ii+1}</span><input class="investigation-number" data-path="story.${ci}.investigations.${ii}.success" data-investigation-success type="number" min="0" max="99" step="1" inputmode="numeric" aria-label="调查 ${ii+1} 数字">${check(`story.${ci}.investigations.${ii}.attempted`,"box-check","已进行")}</div>`).join("")}</div></div>`;
   }).join("");
@@ -833,13 +873,25 @@ if(typeof ResizeObserver==="function"){
 }
 function closeSidebar(){$("#sidebar").classList.remove("open");$("#scrim").classList.remove("open")}
 let androidSharedCampaign=null;
-function secondScreenUrl(){
+function isLocalHost(host){
+  return /^(?:(?:[a-z0-9-]+\.)*localhost\.?|127(?:\.\d+){3}|\[::1?\]|0\.0\.0\.0)$/i.test(host);
+}
+function secondScreenUrl(share=false){
   if(window.KFAndroidFiles?.lanDisplayUrl){
     const url=String(window.KFAndroidFiles.lanDisplayUrl(activeCampaign||"")||"");
     if(url){androidSharedCampaign=activeCampaign;refreshDisplayUrlHint()}
     return url;
   }
-  return new URL(`/modules/display/?campaignId=${encodeURIComponent(activeCampaign||"")}`,location.href).href
+  const url=new URL(`/modules/display/?campaignId=${encodeURIComponent(activeCampaign||"")}`,location.href);
+  if(share&&isLocalHost(url.hostname)){
+    const host=$("#displayLanHost").value.trim();
+    if(!host||!/^([a-z0-9.-]+|\[[a-f0-9:]+\])$/i.test(host))return "";
+    try{
+      url.hostname=host;
+      if(isLocalHost(url.hostname)||!url.hostname)return "";
+    }catch{return ""}
+  }
+  return url.href;
 }
 function stopDisplayShare(){
   window.KFAndroidFiles?.stopLanDisplay?.();
@@ -852,9 +904,38 @@ function refreshDisplayUrlHint(){
   if(stopButton)stopButton.hidden=!window.KFAndroidFiles?.stopLanDisplay;
   if(window.KFAndroidFiles?.lanDisplayUrl){
     output.textContent=androidSharedCampaign&&androidSharedCampaign===activeCampaign?"当前战役已开始局域网分享。":"打开第二屏或复制网址可开始局域网分享。";
-  }else output.textContent=secondScreenUrl();
+  }else{
+    const local=isLocalHost(location.hostname);
+    $("#displayLanField").hidden=!local;
+    const url=secondScreenUrl(true);
+    output.textContent=url?`${url} （另一设备请登录同一账号）`:"请填写运行助手的电脑在局域网中的 IP 地址。";
+  }
 }
-const juraPanel=createJuraPanel({root:$("#juraPanel"),getState:()=>sharedSettings.jura,getCampaignId:()=>"shared",save:value=>{sharedSettings.jura=value;queueSharedSettingsSave("jura",value)},notify:toast,catalog:window.KF_JURA_DATA||{},getSheets:()=>knightSheets(),adjustGold:adjustSheetGold});
+$("#displayLanHost").value=localStorage.getItem("kfDisplayLanHost")||"";
+$("#displayLanHost").oninput=event=>{
+  localStorage.setItem("kfDisplayLanHost",event.target.value.trim());
+  refreshDisplayUrlHint();
+};
+function saveJura(value,charges){
+  if(pendingSettings().some(item=>item.payments))throw new Error("请等上一笔尤拉支付同步完成");
+  const extra={};
+  if(charges?.length){
+    extra.previousJura=sharedSettings.jura;
+    extra.payments=charges.map(({sheetId,delta})=>{
+      const sheet=sheets.find(s=>s.id===sheetId);
+      if(!sheet||pending.some(item=>item.sheetId===sheetId&&item.path==="gold"&&operationOwnedBy(item,user?.id))){
+        throw new Error("请先同步支付骑士的金币余额");
+      }
+      const before=Number(sheet.state.gold)||0;
+      if(!Number.isInteger(before)||before+delta<0||before+delta>99999)throw new Error("骑士余额不足或超出范围");
+      return {sheetId,before,delta};
+    });
+  }
+  queueSharedSettingsSave("jura",value,undefined,extra);
+  sharedSettings.jura=value;
+  for(const p of extra.payments||[])sheets.find(sheet=>sheet.id===p.sheetId).state.gold=p.before+p.delta;
+}
+const juraPanel=createJuraPanel({root:$("#juraPanel"),getState:()=>sharedSettings.jura,getCampaignId:()=>user?.id,save:saveJura,notify:toast,catalog:window.KF_JURA_DATA||{},getSheets:()=>knightSheets(),adjustGold:adjustSheetGold,atomicPayments:()=>atomicJura});
 $("#openJura").onclick=()=>{showOverview();closeSidebar();$("#juraPanel").scrollIntoView({behavior:"smooth",block:"start"})};
 $("#authMode").onclick=()=>{isRegister=!isRegister;$("#authSubmit").textContent=isRegister?"注册":"登录";$("#authMode").textContent=isRegister?"已有账号？登录":"没有账号？注册";$("#authPassword").autocomplete=isRegister?"new-password":"current-password"};
 $("#authForm").onsubmit=async e=>{e.preventDefault();try{const route=isRegister?"register":"login";const data=await api(`/api/auth/${route}`,{method:"POST",body:JSON.stringify({username:$("#authUsername").value,password:$("#authPassword").value})});user=data.user;await showApp()}catch(err){$("#authHint").textContent=err.message}};
@@ -892,7 +973,15 @@ $("#overview").onclick=e=>{const leader=e.target.closest("[data-leader-sheet]");
 $("#overview").onkeydown=e=>{if((e.key==="Enter"||e.key===" ")&&e.target.matches("[data-open-sheet]")){e.preventDefault();openSheet(e.target.dataset.openSheet)}};
 $("#overviewNew").onclick=()=>$("#newSheet").click();
 $("#openDisplay").onclick=()=>{const url=secondScreenUrl();if(!url)return toast("请先连接 Wi-Fi 或开启手机热点");if(window.KFAndroidFiles?.openExternalUrl)window.KFAndroidFiles.openExternalUrl(url);else window.open(url,"kf-second-screen","noopener")};
-$("#copyDisplayUrl").onclick=async()=>{const url=secondScreenUrl();if(!url)return toast("请先连接 Wi-Fi 或开启手机热点");try{await navigator.clipboard.writeText(url);toast("第二屏地址已复制")}catch{toast("无法访问剪贴板")}};
+$("#copyDisplayUrl").onclick=async()=>{
+  const url=secondScreenUrl(true);
+  if(!url){
+    if(window.KFAndroidFiles?.lanDisplayUrl)return toast("请先连接 Wi-Fi 或开启手机热点");
+    $("#displayLanHost").focus();return toast("请填写本机局域网 IP，不含端口");
+  }
+  try{await navigator.clipboard.writeText(url);toast("第二屏地址已复制")}
+  catch{prompt("请手动复制第二屏网址",url)}
+};
 $("#stopDisplayShare")?.addEventListener("click",()=>{stopDisplayShare();toast("已停止第二屏分享")});
 $("#mapScale").oninput=e=>{$("#mapScaleValue").textContent=`${e.target.value}%`};
 $("#mapScale").onchange=e=>campaignOp("presentation.settings.mapScale",Math.max(50,Math.min(200,Number(e.target.value)||100)));
@@ -956,6 +1045,9 @@ $("#sheetForm").addEventListener("beforeinput",e=>{
 $("#sheetForm").addEventListener("input",e=>{
   const el=e.target,path=el.dataset.path;
   if(!path)return;
+  if(path==="gold"&&pendingSettings().some(item=>item.payments?.some(p=>p.sheetId===active))){
+    el.value=String(state.gold??0);toast("请等尤拉支付同步完成后再修改金钱");return;
+  }
   let value=el.type==="checkbox"?el.checked:el.value;
   if(el.type==="number"){
     const limit=sheetNumberLimit(path);
@@ -988,7 +1080,26 @@ $("#sheetForm").addEventListener("click",e=>{const h=e.target.closest("[data-hea
 $("#addRapport").onclick=()=>{state.rapport.push({knight:"",hearts:[false,false,false],favor:""});op("rapport",[...state.rapport]);renderRapport();renderValues()};
 $("#matrixLock").onclick=()=>{op("choicesUnlocked",!Boolean(state.choicesUnlocked));renderMatrix();renderValues();toast(state.choicesUnlocked?"抉择矩阵已解锁":"抉择矩阵已锁定")};
 $$(".add-list").forEach(b=>b.onclick=()=>{state[b.dataset.list].push("");op(b.dataset.list,[...state[b.dataset.list]]);renderList(b.dataset.list);renderValues()});
-$("#exportAll").onclick=async()=>{try{await syncLocalOperations();if(pending.some(item=>operationOwnedBy(item,user?.id))||campaignPending.some(item=>operationOwnedBy(item,user?.id))||pendingSettings().length)return toast("修改仍在保存，请在显示已保存后再导出存档");download("kf-unified-save.json",await api(`/api/campaign-export?campaignId=${encodeURIComponent(activeCampaign)}`))}catch(error){toast(error.message)}};
+function exportReadiness(campaignId,ownerId){
+  if(campaignId!==activeCampaign||ownerId!==user?.id)throw new Error("账号或战役已切换，请重新导出");
+  const dirty=window.KF_MODULE_BRIDGE.pendingModules(campaignId,ownerId);
+  if(dirty.length)throw new Error(`请先打开${dirty.join("、")}，等顶部显示已同步后再导出`);
+  const relevant=[...pending,...campaignPending.filter(item=>item.campaignId===campaignId)]
+    .filter(item=>operationOwnedBy(item,ownerId));
+  if(relevant.some(item=>!item.syncBlocked)||pendingSettings().length)throw new Error("修改仍在保存，请在同步完成后再导出");
+  return relevant.length;
+}
+$("#exportAll").onclick=async()=>{
+  const campaignId=activeCampaign,ownerId=user?.id;
+  try{
+    await syncLocalOperations();
+    const blocked=exportReadiness(campaignId,ownerId);
+    if(blocked&&!confirm(`有 ${blocked} 条修改对应的档案已删除或不可用。将保留本机草稿，恢复档案后可继续同步。是否先导出其余进度？`))return;
+    const backup=await api(`/api/campaign-export?campaignId=${encodeURIComponent(campaignId)}`);
+    if(exportReadiness(campaignId,ownerId)!==blocked||backup?.format!=="kf-unified-campaign")throw new Error("存档状态已变化或不完整，请重新导出");
+    download("kf-unified-save.json",backup);
+  }catch(error){toast(error.message)}
+};
 $("#importFile").onchange=async e=>{const file=e.target.files[0];if(!file)return;try{const data=JSON.parse(await file.text()),created=await api("/api/campaign-import",{method:"POST",body:JSON.stringify(data)});await Promise.all([loadCampaigns(created.id),loadSharedSettings()]);migrateLegacyJura();await refreshLists();showOverview();toast("存档导入完成，账号共享记录已合并")}catch(err){toast(err.message)}finally{e.target.value=""}};
 $("#partyTile").onchange=e=>campaignOp(campaignMapPath("partyTile"),e.target.value.trim());$("#mapRound").onchange=e=>campaignOp(campaignMapPath("round"),Math.max(0,Number(e.target.value)||0));
 $("#advanceMapRound").onclick=()=>{campaignOp(campaignMapPath("round"),(campaignMapState().round||0)+1);renderMap()};
@@ -1004,7 +1115,7 @@ function openEncounterAssistant(monster,level,type){
     level=encounter.encounterLevels[0].level;type="special";
   }
   localStorage.setItem(`kfEncounterHandoff:${activeCampaign}`,JSON.stringify({
-    id:compatibleUuid(),createdAt:Date.now(),campaignId:activeCampaign,source:"overview",
+    id:compatibleUuid(),createdAt:Date.now(),campaignId:activeCampaign,source:"overview",destination:"encounter",
     monsterId:encounter?.id||"",monster,level:Number(level)||1,type:type||"normal",returnUrl:"/"
   }));
   location.href=campaignModuleUrl("/modules/encounter/")

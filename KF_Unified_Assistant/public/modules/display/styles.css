@@ -1,6 +1,7 @@
 :root{color-scheme:dark;--ink:#f3eee2;--muted:#aaa49a;--line:#4b4740;--gold:#c8a966;--red:#9e2e32;--panel:#1b1a18;--cell:rgba(244,228,194,.16)}
 .board-marker.knight{padding:0;overflow:visible;background:transparent;border:0;box-shadow:none}.knight-avatar{display:block;width:100%;height:100%;border-radius:50%;object-fit:cover}.knight-start-marker{display:block;width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 2px 2px rgba(0,0,0,.7))}.board-marker.knight .marker-arrow{z-index:2;text-shadow:0 1px 3px #000}
 *{box-sizing:border-box}
+.display-body .connection:has(.connection-dot.stale){color:#fff1d8;background:#802d26;padding:4px 8px;border-radius:4px}
 html,body{margin:0;min-height:100%;background:#11100e;color:var(--ink);font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:0}
 body{height:100vh;overflow:hidden}
 .display-body{display:grid;grid-template-rows:auto minmax(0,1fr);height:100vh;overflow:hidden}.display-body .display-header{display:block;height:auto;min-height:0;padding:8px;border-bottom:1px solid var(--line);background:#111714}.display-body .display-header[hidden]{display:none}.display-body .display-root{height:auto;min-height:0;overflow:auto}.display-body .map-scene,.display-body .encounter-scene,.display-body .conflict-scene,.display-body .rogue-display-scene{min-height:100%}

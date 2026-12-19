@@ -604,7 +604,8 @@
     $("#runStatus").textContent = ({active:"进行中",won:"战役胜利",lost:"战役失败"})[state.status] || state.status;
     renderParty(); renderRewards(); renderResolution(); renderRewardChoice(); renderLinkEditor(); renderMap();
     const pending = state.pendingBattle;
-    $("#pendingNotice").innerHTML = pending ? `<p class="reward-item">待结算：${esc(pending.monster)} · <a href="${esc(campaignUrl("/modules/aibp/"))}">返回 AI/BP</a></p>` : "";
+    $("#pendingNotice").innerHTML = pending ? `<p class="reward-item">待结算：${esc(pending.monster)} · <button type="button" data-return-battle>返回 AI/BP</button></p>` : "";
+    $("[data-return-battle]")?.addEventListener("click", resumePendingBattle);
   }
   $("#startRun").addEventListener("click", startRun);
   $("#newRun").addEventListener("click", () => { if (!confirm("新建肉鸽战役会建立一个新的存档，保留当前肉鸽进度，确定继续？")) return; createNewSlot(); });

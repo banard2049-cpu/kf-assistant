@@ -3,6 +3,39 @@
 
   const body = document.body;
   const moduleName = body.dataset.kfModule;
+  function valueSignature(value) {
+    let first = 2166136261, second = 5381;
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      first = Math.imul(first ^ code, 16777619);
+      second = Math.imul(second, 33) ^ code;
+    }
+    return `${value.length}:${first >>> 0}:${second >>> 0}`;
+  }
+  const dirtyValue = (metadata, value) => Boolean(value && (metadata.acknowledgedSignature
+    ? valueSignature(value) !== metadata.acknowledgedSignature
+    : value !== metadata.acknowledgedValue));
+
+  // The overview only reads working copies. Never replay a snapshot there:
+  // the module owns its conflict handling and validation.
+  if (!moduleName) {
+    window.KF_MODULE_BRIDGE = {
+      pendingModules(campaign, owner) {
+        const pending = [];
+        for (const [name, key, label] of [
+          ["map", "kf-map-host-v8", "地图"], ["encounter", "kf-encounter-assistant-v1", "遭遇战"],
+          ["aibp", "kf-aibp-assistant-v1", "AI/BP"], ["roguePath", "kf-rogue-path-v2", "肉鸽之路"]
+        ]) {
+          const metadata = JSON.parse(localStorage.getItem(`kfModuleCache:${campaign}:${name}`) || "null") || {};
+          if (metadata.userId && metadata.userId !== owner) continue;
+          const value = localStorage.getItem(`kfModuleState:${campaign}:${key}`) || metadata.value;
+          if (dirtyValue(metadata, value)) pending.push(label);
+        }
+        return pending;
+      }
+    };
+    return;
+  }
   const stateModuleName = moduleName === "rogue" ? "roguePath" : moduleName;
   const legacyStorageKey = body.dataset.storageKey;
   const originalApp = body.dataset.originalApp || "app.js?v=115";
@@ -28,18 +61,7 @@
     try { return JSON.parse(localStorage.getItem(cacheKey) || "null") || {}; }
     catch { return {}; }
   })();
-  const valueSignature = value => {
-    let first = 2166136261, second = 5381;
-    for (let index = 0; index < value.length; index += 1) {
-      const code = value.charCodeAt(index);
-      first = Math.imul(first ^ code, 16777619);
-      second = Math.imul(second, 33) ^ code;
-    }
-    return `${value.length}:${first >>> 0}:${second >>> 0}`;
-  };
-  const cacheIsDirty = () => Boolean(cache.value && (cache.acknowledgedSignature
-    ? valueSignature(cache.value) !== cache.acknowledgedSignature
-    : cache.value !== cache.acknowledgedValue));
+  const cacheIsDirty = () => dirtyValue(cache, cache.value);
   const storeCache = () => {
     if (typeof cache.acknowledgedValue === "string") {
       cache.acknowledgedSignature = valueSignature(cache.acknowledgedValue);
@@ -143,7 +165,7 @@
       ...options,
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "服务器请求失败");
+    if (!response.ok) throw Object.assign(new Error(data.error || "服务器请求失败"), { status: response.status, data });
     return data;
   };
 
@@ -193,6 +215,53 @@
   let queued = false;
   let operationQueue = [];
   let lastScenePublish = 0;
+  let rejected = null;
+  let retryDelay = 250;
+  const modulePath = `modules.${stateModuleName}`;
+  const resolveButton = document.createElement("button");
+  resolveButton.type = "button";
+  resolveButton.hidden = true;
+  resolveButton.textContent = "处理地图冲突";
+  body.querySelector("header[data-unified-topbar] [data-topbar-actions]")?.prepend(resolveButton);
+  resolveButton.onclick = async () => {
+    if (!Number.isInteger(rejected?.mapRevision)) return;
+    const decision = prompt("本轮地图在另一页面有更新。本机进度已保留，可先导出地图备份。\n输入 1 读取服务器地图，或输入 2 用本机地图覆盖该版本。取消可暂不处理。");
+    if (decision !== "1" && decision !== "2") return;
+    window.KF_MODULE_BRIDGE.persist?.();
+    const local = captureCurrentValue();
+    if (decision === "1") {
+      resolveButton.disabled = true;
+      try {
+        const { campaign } = await api(`campaigns/${activeCampaign}`);
+        const map = campaign?.state?.modules?.map;
+        window.KF_MODULE_BRIDGE.persist?.();
+        if (local !== captureCurrentValue()) throw new Error("本机地图又有修改，请重新选择");
+        if (!Number.isInteger(campaign?.revision) || campaign.revision < rejected.mapRevision ||
+            !map || (window.KF_MODULE_BRIDGE.canLoadMap && !window.KF_MODULE_BRIDGE.canLoadMap(map))) {
+          throw new Error("服务器地图不可用");
+        }
+        applyAuthoritativeConflict({ ...campaign, conflicts: [{ path: modulePath, resolution: "existing" }] }, []);
+        campaignRevision = campaign.revision;
+        rejected = null;
+        resolveButton.hidden = true;
+        status.textContent = "已同步";
+        status.title = "";
+      } catch (error) {
+        status.textContent = `未同步 · ${error.message}`;
+      } finally {
+        resolveButton.disabled = false;
+      }
+    } else if (local) {
+      cache.revision = campaignRevision = rejected.mapRevision;
+      rejected = null;
+      resolveButton.hidden = true;
+      status.title = "";
+      storeCache();
+      lastValue = local;
+      queueOperation(modulePath, JSON.parse(local));
+      drainQueue();
+    }
+  };
 
   function applyAuthoritativeConflict(result, batch) {
     const path = `modules.${stateModuleName}`;
@@ -235,6 +304,10 @@
       try {
         const value = JSON.parse(localStorage.getItem(handoffKey(key)) || "null");
         if (value?.campaignId !== activeCampaign) continue;
+        if (value.destination && value.destination !== moduleName) continue;
+        if (!value.destination && moduleName === "aibp" && ["map", "overview"].includes(value.source)) continue;
+        if (!value.destination && value.source === "map-wheel" &&
+            (moduleName === "encounter" ? value.appliedAibp : value.appliedEncounter)) continue;
         if (value.roguePath && value.slotId) {
           const activeSlot = localStorage.getItem(`kf-rogue-path-active-slot-v1:${activeCampaign}`);
           if (activeSlot && activeSlot !== value.slotId) continue;
@@ -259,13 +332,7 @@
     const monster = window.KF_ENCOUNTER_DATA?.monsters?.find(item =>
       item.id === handoff.monsterId || item.name === handoff.monster
     );
-    const button = monster && document.querySelector(`[data-monster="${monster.id}"]`);
-    if (!button) return;
-    button.click();
-    const level = document.querySelector("#level");
-    if (level) { level.value = String(handoff.level); level.dispatchEvent(new Event("change", { bubbles: true })); }
-    const type = document.querySelector("#encounterType");
-    if (type) { type.value = handoff.type || "normal"; type.dispatchEvent(new Event("change", { bubbles: true })); }
+    if (!monster || !window.KF_ENCOUNTER_HANDOFF?.(monster, handoff)) return;
     handoff.appliedEncounter = true;
     localStorage.setItem(handoffKey("kfEncounterHandoff"), JSON.stringify(handoff));
   }
@@ -297,6 +364,10 @@
   }
 
   function queueOperation(path, value, baseRevision = campaignRevision) {
+    if (rejected && path === modulePath) {
+      if (Number.isInteger(rejected.mapRevision) || rejected.signature === valueSignature(JSON.stringify(value))) return;
+      rejected = null;
+    }
     if (path === `modules.${stateModuleName}` && (moduleName === "map" || cacheIsDirty()) && Number.isInteger(cache.revision)) {
       baseRevision = Math.min(baseRevision, cache.revision);
     }
@@ -322,27 +393,54 @@
     saving = true;
     queued = false;
     const batch = operationQueue.splice(0, 200);
-    status.textContent = navigator.onLine ? "同步中…" : "离线暂存";
+    if (!rejected) status.textContent = navigator.onLine ? "同步中…" : "离线暂存";
     try {
       const result = await api("campaign-sync", {
         method: "POST",
         body: JSON.stringify({ campaignId: activeCampaign, operations: batch }),
       });
+      if (!Number.isInteger(result.revision)) throw new Error("未收到同步确认");
       campaignRevision = result.revision;
+      retryDelay = 250;
       const serverWon = applyAuthoritativeConflict(result, batch);
       const savedModule = batch.find(operation => operation.path === `modules.${stateModuleName}`);
       if (savedModule && !serverWon) {
         captureCurrentValue();
         acknowledgeValue(JSON.stringify(savedModule.value), result.revision);
+        // An edit queued during this write descends from the acknowledged
+        // snapshot. Presentation-only replies must never advance its base.
+        for (const pending of operationQueue) {
+          if (pending.path === modulePath) pending.baseRevision = result.revision;
+        }
       }
-      status.textContent = serverWon === "deferred" ? "继续同步本机新修改…" : "已同步";
+      if (!rejected) status.textContent = serverWon === "deferred" || cacheIsDirty() ? "继续同步本机新修改…" : "已同步";
     } catch (error) {
-      operationQueue.unshift(...batch);
-      queued = true;
-      status.textContent = navigator.onLine ? error.message : "离线暂存";
+      const submitted = batch.find(item => item.path === modulePath);
+      if ([400, 401, 403, 404, 409, 410, 413].includes(error.status)) {
+        if (submitted) {
+          // Reveal the module's local import/export controls for recovery.
+          body.dataset.syncRecovery = "true";
+          rejected = { signature: valueSignature(JSON.stringify(submitted.value)), mapRevision: error.data?.mapRevision };
+          if (Number.isInteger(rejected.mapRevision)) {
+            resolveButton.hidden = false;
+            operationQueue = operationQueue.filter(item => item.path !== modulePath);
+          } else if (operationQueue.some(item => item.path === modulePath)) rejected = null;
+        }
+        status.textContent = [400, 413].includes(error.status) && submitted
+          ? "未同步 · 请先导出备份" : `未同步 · ${error.message}`;
+        status.title = `${error.message}。进度仍在本机。`;
+      } else {
+        // Coalesce superseded snapshots. Replaying two different full copies
+        // with the same base in one transaction would conflict with itself.
+        const newer = new Set(operationQueue.map(item => item.path));
+        operationQueue.unshift(...batch.filter(item => !newer.has(item.path)));
+        queued = true;
+        retryDelay = Math.min(10000, retryDelay * 2);
+        status.textContent = navigator.onLine ? error.message : "离线暂存";
+      }
     } finally {
       saving = false;
-      if (operationQueue.length && navigator.onLine) setTimeout(drainQueue, 250);
+      if (operationQueue.length && navigator.onLine) setTimeout(drainQueue, retryDelay);
     }
   }
 
@@ -356,11 +454,11 @@
   }
 
   async function flushCurrentValue() {
+    window.KF_MODULE_BRIDGE.persist?.();
     queueCurrentValue();
     publishScene(true);
     const deadline = Date.now() + 1600;
-    while ((saving || operationQueue.length) && Date.now() < deadline) {
-      await drainQueue();
+    while (navigator.onLine && (saving || operationQueue.length) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 40));
     }
   }
@@ -459,12 +557,8 @@
         acknowledgeValue(cache.value, campaignRevision);
       }
       window.KF_MODULE_BOOTSTRAP = { campaignId: activeCampaign, storageKey, serverState: value, offline: false };
-      const handoff = readHandoff();
-      if (moduleName === "encounter" && handoff && !handoff.appliedEncounter) {
-        localStorage.removeItem(storageKey);
-      }
       lastValue = localStorage.getItem(storageKey) || "";
-      status.textContent = `${detail.campaign.name} · 已同步`;
+      status.textContent = dirty ? "等待同步本机修改…" : `${detail.campaign.name} · 已同步`;
       await script();
       if (moduleName === "encounter") applyEncounterHandoff();
       if (moduleName === "aibp") applyAibpHandoff(campaignState.modules?.roguePath);
@@ -500,6 +594,19 @@
   }
 
   function watchCurrentValue() {
+    // Normal navigation can wait briefly for a pending edit. Closing the tab
+    // still leaves the working copy for the overview's export check.
+    document.addEventListener("click", async event => {
+      const link = event.target.closest("header[data-unified-topbar] nav a[href]");
+      if (!link || link.target || event.defaultPrevented || event.button !== 0 ||
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !navigator.onLine || rejected) return;
+      window.KF_MODULE_BRIDGE.persist?.();
+      captureCurrentValue();
+      if (!cacheIsDirty()) return;
+      event.preventDefault();
+      await flushCurrentValue();
+      location.href = link.href;
+    });
     setInterval(() => {
       const current = captureCurrentValue();
       if (current && current !== lastValue) {

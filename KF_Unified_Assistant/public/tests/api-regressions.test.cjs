@@ -221,6 +221,86 @@ test('campaign import remaps module/history references and display ETags follow 
     const createCampaign = async name => (await api('campaigns', 'POST', { name })).campaign.id;
     const saveCampaign = (id, ...operations) => api('campaign-sync', 'POST', { campaignId: id, operations });
     const readCampaign = async id => (await api('campaigns/' + id)).campaign;
+    async function expectFailure(route, body, status, method='POST') {
+      const response = await fetch(url(route), { method, headers: { 'Content-Type':'application/json',Cookie:cookie },body:JSON.stringify(body) });
+      const data = await response.json();
+      assert.equal(response.status, status, route);
+      return data;
+    }
+
+    await t.test('a stale same-round map cannot erase another controller change', async () => {
+      const id = await createCampaign('two controllers');
+      const map = (time, threat) => ({round:3, trackers:{time, threat}});
+      const start = await saveCampaign(id, op('both_start_map','modules.map',map(2,0)));
+      const a = await saveCampaign(id, op('device_a_map','modules.map',map(2,2),start.revision));
+      const b = op('device_b_map','modules.map',map(4,0),start.revision);
+      const conflict = await expectFailure('campaign-sync',{campaignId:id,operations:[b]},409);
+      assert.equal(conflict.mapRevision,a.revision);
+      assert.deepEqual((await readCampaign(id)).state.modules.map,map(2,2));
+      const retry = await saveCampaign(id,{...b,baseRevision:a.revision,value:map(4,2)});
+      assert.deepEqual(retry.state.modules.map,map(4,2));
+    });
+
+    await t.test('valid long knight sheets round trip, broken nested data is rejected before inserting', async () => {
+      const copy=structuredClone(exported.campaign.sheets[0]);
+      copy.state.notes='字'.repeat(6000);
+      copy.state.armory=Array(4).fill('甲'.repeat(200));
+      const payload={format:'kf-unified-knight',schemaVersion:1,sheet:copy};
+      const restored=await api('sheet-import','POST',payload);
+      assert.equal(restored.sheet.state.notes,copy.state.notes);
+      assert.deepEqual(restored.sheet.state.armory,copy.state.armory);
+      const legacy=await api('sheet-import','POST',{...payload,sheet:{state:{knightId:'stoneface'}}});
+      assert.equal(legacy.sheet.state.story.length,5);
+      assert.equal(legacy.sheet.state.gold,0);
+      const before=(await api('sheets')).sheets.length;
+      for(const patch of [{story:[null]}, {story:{}}, {story:[{investigations:[null]}]}, {rapport:[null]}, {virtues:{bravery:null}}, {armory:{bad:true}}, {gold:-1}, {notes:'字'.repeat(7000)}]){
+        const bad={...copy,state:{...copy.state,...patch}};
+        await expectFailure('sheet-import',{...payload,sheet:bad},400);
+        await expectFailure('campaign-import',{...exported,campaign:{...exported.campaign,sheets:[copy,{...bad,id:'invalid'}]}},400);
+      }
+      assert.equal((await api('sheets')).sheets.length,before);
+    });
+
+    await t.test('Jura payments, undo, retry and stale balances are transactional', async () => {
+      const payers=[];
+      for(const gold of [3,20]){
+        const id=(await api('sheets','POST',{campaignId,knightId:'stoneface'})).sheet.id;
+        await api('sync','POST',{sheetId:id,operations:[op('credit_'+gold+'_test','gold',gold)]});
+        payers.push({sheetId:id,before:gold,delta:gold===3?-3:-2});
+      }
+      const balances=()=>Promise.all(payers.map(async p=>(await api('sheets/'+p.sheetId)).sheet.state.gold));
+      const previous=(await api('user-settings')).settings.jura;
+      const value={...previous,shards:previous.shards-3,built:[...previous.built,'test']};
+      const build={id:'jura_build_one',section:'jura',value,previousJura:previous,payments:payers};
+      const send=operation=>api('user-settings','PATCH',{operations:[operation]});
+      const reject=operation=>expectFailure('user-settings',{operations:[operation]},409,'PATCH');
+      await reject({...build,payments:[payers[0],{...payers[1],before:10}]});
+      assert.deepEqual(await balances(),[3,20]);
+      assert.deepEqual((await api('user-settings')).settings.jura,previous);
+      await send(build); await send(build);
+      assert.deepEqual(await balances(),[0,18]);
+      await reject({...build,id:'jura_stale_price',payments:[{...payers[1],before:18}]});
+      const undo={...build,id:'jura_refund_one',previousJura:value,value:previous,
+        payments:payers.map(p=>({...p,before:p.before+p.delta,delta:-p.delta}))};
+      await send(undo); await send(undo);
+      assert.deepEqual(await balances(),[3,20]);
+      assert.deepEqual((await api('user-settings')).settings.jura,previous);
+    });
+
+    await t.test('public battle includes only the rogue slot identity and the active undo history is pruned throughout', async () => {
+      const a=await createCampaign('old slots'),b=await createCampaign('new slots');
+      const rogueBattle={id:'req-A',slotId:'slot-A',roster:[{name:'private'}]};
+      const entry={battle:{monsterId:'M_WhiteApe'},history:[{turn:1}]};
+      await saveCampaign(a,op('slots_battle_first','modules.aibp',{...entry,battle:{...entry.battle,rogueBattle},
+        encounters:{M_WhiteApe:entry},rogueEncounters:{'slot-A':{...entry,battle:{...entry.battle,rogueBattle}}}}));
+      const view=await api('display-state?campaignId='+a);
+      assert.deepEqual(view.modules.aibp.battle.rogueBattle,{id:'req-A',slotId:'slot-A'});
+      await saveCampaign(b,op('slots_battle_other','modules.aibp',entry));
+      const old=(await readCampaign(a)).state.modules.aibp;
+      assert.deepEqual(old.encounters.M_WhiteApe.history,[]);
+      assert.deepEqual(old.rogueEncounters['slot-A'].history,[]);
+      assert.equal(old.rogueEncounters['slot-A'].battle.monsterId,'M_WhiteApe');
+    });
 
     await t.test('map sync preserves independent clue changes and resolves stale indexes by squire identity', async () => {
       const id = await createCampaign('clue synchronization');

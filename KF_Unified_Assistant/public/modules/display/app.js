@@ -360,14 +360,13 @@
   const VIRTUE_LABELS=[["bravery","勇敢","BRAVERY"],["tenacity","顽强","TENACITY"],["sagacity","睿智","SAGACITY"],["fortitude","坚韧","FORTITUDE"],["might","威武","MIGHT"],["insight","洞察","INSIGHT"]];
   const CLUE_LABELS={martial:["武","武艺"],errant:["游","游侠"],historic:["史","历史"],mystic:["秘","神秘"]};
   const CLUE_ICONS={martial:"/assets/tokens/红-token.png?v=1",errant:"/assets/tokens/绿-token.png?v=1",historic:"/assets/tokens/黄-token.png?v=1",mystic:"/assets/tokens/蓝-token.png?v=1"};
-  // Resolve the party roster to display beside the AI/BP summary. When the
-  // conflict originated from 肉鸽之路 (a rogue battle is pending), read the rogue
-  // roster: those members are all knights and already carry their six virtues in
-  // `attributes`. Otherwise fall back to the map module's knights (which the API
-  // enriches with `virtues` for knights and `clues` for squires).
+  // A pending rogue run may coexist with an ordinary campaign battle.
   function conflictPartyRoster(payload) {
-    const rogue=payload?.modules?.roguePath;
-    if(rogue?.pendingBattle && Array.isArray(rogue.roster) && rogue.roster.length){
+    const request=payload?.modules?.aibp?.battle?.rogueBattle;
+    const bundle=payload?.modules?.roguePath;
+    const rogue=request?.slotId && Array.isArray(bundle?.slots)
+      ? bundle.slots.find(slot=>slot.id===request.slotId)?.state : null;
+    if(request?.id && rogue?.pendingBattle?.handoffId===request.id && Array.isArray(rogue.roster)){
       return rogue.roster.filter(member=>member.alive!==false).map(member=>({
         heroId:member.knightId||"",
         name:member.name||member.knightId||"骑士",
@@ -803,7 +802,7 @@
     const overflowTerrainSection=remainingTerrainCards.length?`<section class="conflict-terrain-card-block" aria-label="轨道外地形参考"><div class="conflict-terrain-card-list">${remainingTerrainCards.map(card=>`<figure class="conflict-terrain-card">${terrainCardFace(card)}<figcaption>${esc(card.label)}</figcaption></figure>`).join("")}</div></section>`:"";
     const mirrorTerrainCards=boardVisible?"":terrainCards.map(card=>`<figure class="conflict-terrain-card" aria-label="${esc(card.label)}" title="${esc(card.label)}">${terrainCardFace(card)}</figure>`).join("");
     const mirrorPrimaryCards=mirrorTerrainCards||featureCards?`<section class="conflict-mirror-primary-cards" aria-label="地形、特性与战术卡"><div class="conflict-mirror-primary-row">${mirrorTerrainCards}${featureCards}</div></section>`:"";
-    const heroClues=conflictHeroClues(payload.modules?.map);
+    const heroClues=conflictHeroClues({knights:conflictPartyRoster(payload)});
     const primaryFollowup=boardVisible
       ? featureSection
       : `${heroClues}${featureSection}${mirrorPrimaryCards}`;
@@ -856,22 +855,32 @@
     else renderMap(payload);
   }
 
+  let polling = false, forceNext = false;
   async function poll(force = false) {
     if (!activeCampaign) { setConnection("未选择战役","stale"); stateView("未选择战役", "请先在主界面选择战役，再打开第二屏。"); return; }
+    if (polling) { forceNext ||= force; return; }
+    polling = true;
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(),8000);
     try {
       const headers = !force && etag ? { "If-None-Match": etag } : {};
-      const response = await fetch(`/api.php?route=display-state&campaignId=${encodeURIComponent(activeCampaign)}`, { credentials:"same-origin", headers, cache:"no-store" });
-      if (response.status === 401) { setConnection("未登录","stale"); stateView("需要登录", "第二屏必须登录与主屏相同的账号。"); return; }
+      const response = await fetch(`/api.php?route=display-state&campaignId=${encodeURIComponent(activeCampaign)}`, { credentials:"same-origin", headers, cache:"no-store", signal:controller.signal });
+      if (response.status === 401) { etag="";lastPayload=null;lastSuccess=0;setConnection("未登录","stale"); stateView("需要登录", "第二屏必须登录与主屏相同的账号。"); return; }
       if (response.status === 304) { lastSuccess=Date.now(); setConnection("已同步","live"); return; }
-      const data = await response.json().catch(()=>({}));
+      const data = await response.json();
       if (!response.ok) throw new Error(data.error || "同步失败");
-      etag=response.headers.get("ETag")||"";lastSuccess=Date.now();setConnection("已同步","live");render(data);
+      render(data);etag=response.headers.get("ETag")||"";lastSuccess=Date.now();setConnection("已同步","live");
     } catch(error) {
+      etag="";
       setConnection(navigator.onLine?"同步中断":"离线","stale");
       if(sharedDisplay){
         lastPayload=null;
         stateView("第二屏已断开","请从主控台重新打开或复制分享网址。","!");
       }else if(!lastPayload)stateView("无法读取战役",error.message,"!");
+    } finally {
+      clearTimeout(timer);
+      polling=false;
+      if(forceNext){forceNext=false;poll(true)}
     }
   }
 

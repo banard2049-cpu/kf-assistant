@@ -27,6 +27,40 @@ function aibpHarness() {
   return { c, api, nodes, battle: () => api.state().battle };
 }
 
+test('large battles retain each monster but fit the module byte budget after reload', () => {
+  const { api }=aibpHarness();
+  const ids=['M_KnightFen','M_WhiteApe','M_Stonemason','M_PuppetKing','M_BogWitch','M_Knighteater','M_PalebloodWorms','M_WingedNightmare','M_Ironcast'];
+  for(const id of ids){
+    api.selectMonster(id);
+    for(let n=0;n<15;n++){api.draw('ai');api.settle('ai','discard');}
+  }
+  const serialized=api.serializeBattleSave(api.state());
+  assert.ok(Buffer.byteLength(serialized.replaceAll('/', '\\/'))<=1500000);
+  const snapshot=JSON.parse(serialized);
+  assert.ok(!snapshot.encounters?.[snapshot.battle.monsterId]);
+  const restored=api.validateState(snapshot);
+  for(const id of ids) assert.deepEqual(plain(restored.encounters[id].battle.aiDiscard),plain(api.state().encounters[id].battle.aiDiscard));
+  assert.equal(restored.history.length,30);
+});
+
+test('two rogue slots fighting the same monster keep two battles and a separate campaign battle', () => {
+  const {api,c,battle,nodes}=aibpHarness();
+  const id='M_KnightFen', enter=slotId=>c.KF_AIBP_HANDOFF({id:'req-'+slotId,slotId,monsterId:id,roguePath:true,rogueRoster:[],level:1});
+  api.selectMonster(id);api.draw('ai');const normal=battle().activeAI;
+  enter('A');api.draw('ai');const first=battle().activeAI;
+  enter('B');assert.equal(battle().activeAI,'');api.draw('ai');api.settle('ai','discard');
+  const serialized=api.serializeBattleSave(api.state());
+  Object.assign(api.state(),api.validateState(JSON.parse(serialized)));
+  enter('A');assert.equal(battle().activeAI,first);assert.equal(api.state().history.length,1);
+  enter('B');assert.equal(api.state().history.length,2);
+  nodes.get('#resetBattle').click();
+  assert.equal(battle().rogueBattle.slotId,'B');
+  assert.equal(api.state().history.length,0);
+  enter('A');assert.equal(battle().activeAI,first);
+  api.selectMonster('M_WhiteApe');api.selectMonster(id);
+  assert.equal(battle().activeAI,normal);assert.ok(!battle().rogueBattle);
+});
+
 test('five-player signature has a completion control and no longer blocks mob generation', () => {
   const { api, nodes, battle } = aibpHarness();
   api.selectMonster('M_PalebloodWorms'); api.rebuild(); api.resolveAccursed('fail');
@@ -130,6 +164,24 @@ function encounterHarness() {
   vm.runInContext(source.slice(0, source.lastIndexOf('  renderApp();')) + 'window.testApi={exportSave,importSave,blankState,state:()=>state};})();', c);
   return { c, nodes, blobs, downloads, monsterButtons, api: c.window.testApi };
 }
+
+test('an encounter handoff keeps the old fight until the requested setup can be saved', () => {
+  const {c,api} = encounterHarness();
+  const begin = c.window.KF_ENCOUNTER_HANDOFF;
+  const monster = c.window.KF_ENCOUNTER_DATA.monsters.find(m => !m.special && m.id !== api.state().monsterId);
+  const request = {type:'ambush',level:monster.encounterLevels[0].level};
+  api.state().scrapes = 5;
+  assert.equal(begin({id:'missing'},request),false);
+  const store = c.localStorage.setItem;
+  c.localStorage.setItem = () => {throw new Error('full')};
+  assert.equal(begin(monster,request),false);
+  assert.equal(api.state().scrapes,5);
+  c.localStorage.setItem = store;
+  assert.equal(begin(monster,request),true);
+  assert.equal(api.state().monsterId,monster.id);
+  assert.equal(api.state().encounterType,'ambush');
+  assert.equal(api.state().scrapes,0);
+});
 
 test('encounter export downloads a valid save and legacy configs do not break import', async () => {
   const { api, blobs, downloads, nodes } = encounterHarness();

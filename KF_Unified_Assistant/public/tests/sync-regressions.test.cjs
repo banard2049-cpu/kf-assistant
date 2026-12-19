@@ -30,6 +30,81 @@ function harness() {
   return { context, requests, storage, saves, timers, pendingSaves };
 }
 
+test('export waits for active edits, identifies dirty modules and counts unavailable drafts separately', () => {
+  const {context:c}=harness();
+  let dirty=[];
+  c.window={KF_MODULE_BRIDGE:{pendingModules:()=>dirty}};
+  vm.runInContext(section('function exportReadiness(', '$("#exportAll").onclick='), c);
+  const ready=()=>c.exportReadiness('campaign-A','user-A');
+  c.campaignPending.push({campaignId:'another',userId:'user-A'});
+  c.pending.push({sheetId:'removed',syncBlocked:true,userId:'user-A'}, {sheetId:'other',userId:'user-B'});
+  assert.equal(ready(),1);
+  dirty=['地图','AI/BP'];
+  assert.throws(ready,/地图、AI\/BP/);
+  dirty=[];
+  c.pending[0].syncBlocked=false;
+  assert.throws(ready,/保存/);
+  c.pending.length=0;
+  c.pendingSettings=()=>[{section:'jura'}];
+  assert.throws(ready,/保存/);
+  c.activeCampaign='another';
+  assert.throws(ready,/切换/);
+});
+
+test('copied display links from the server PC require a LAN host and preserve port and campaign', () => {
+  const {context:c}=harness();
+  let host='';
+  Object.assign(c,{window:{},URL,location:new URL('http://127.0.0.1:8080/'),$:()=>({value:host})});
+  vm.runInContext(section('function isLocalHost(', 'function stopDisplayShare('), c);
+  assert.equal(c.secondScreenUrl(),'http://127.0.0.1:8080/modules/display/?campaignId=campaign-A');
+  for(host of ['','127.0.0.1','localhost','localhost.','0.0.0.0','[::1]','[::]','invalid/path','127.1','1.2.3.4:80']) {
+    assert.equal(c.secondScreenUrl(true),'');
+  }
+  host='192.168.10.15';
+  assert.equal(c.secondScreenUrl(true),'http://192.168.10.15:8080/modules/display/?campaignId=campaign-A');
+  c.location=new URL('http://kf.local:1234/');
+  assert.equal(c.secondScreenUrl(true),'http://kf.local:1234/modules/display/?campaignId=campaign-A');
+});
+
+test('a Jura purchase queues all payer balances with the prior record and protects pending gold edits', () => {
+  const {context:c}=harness();
+  const writes=[];
+  c.sheets[0].state={gold:3};c.sheets[1].state={gold:7};
+  c.sharedSettings={jura:{shards:10}};
+  c.queueSharedSettingsSave=(section,value,key,extra)=>writes.push({section,value,...extra});
+  vm.runInContext(section('function saveJura(', 'const juraPanel='), c);
+  const purchase=()=>c.saveJura({shards:7},[{sheetId:'sheet-A',delta:-3},{sheetId:'sheet-B',delta:-2}]);
+  c.pending.push({sheetId:'sheet-B',path:'gold',userId:c.user.id});
+  assert.throws(purchase,/先同步/);
+  assert.equal(c.sheets[0].state.gold,3);
+  c.pending.length=0;
+  purchase();
+  assert.deepEqual(plain(writes),[{section:'jura',previousJura:{shards:10},value:{shards:7},payments:[
+    {sheetId:'sheet-A',before:3,delta:-3},{sheetId:'sheet-B',before:7,delta:-2}
+  ]}]);
+  assert.equal(c.sheets[1].state.gold,5);
+  c.pendingSettings=()=>writes;
+  assert.throws(()=>c.saveJura({shards:3}),/上一笔/);
+  const listeners={};
+  c.$=()=>({addEventListener(name,callback){listeners[name]=callback;}});
+  vm.runInContext(section('$("#sheetForm").addEventListener("input"', '$("#sheetForm").addEventListener("focusout"'), c);
+  listeners.input({target:{dataset:{path:'gold'},value:'15',type:'number'}});
+  assert.equal(c.pending.length,0);
+});
+
+test('overview payments use the refreshed balance and preserve queued local edits', async()=>{
+  const {context:c,requests}=harness();
+  c.viewMode='overview';c.state.gold=10;
+  const refresh=c.refreshLists();
+  requests[0].resolve({sheets:[{id:'sheet-A',revision:4,state:{gold:20}}]});
+  requests[1].resolve({sheets:[]});await refresh;
+  assert.equal(c.adjustSheetGold('sheet-A',-5),15);
+  const second=c.refreshLists();
+  requests[2].resolve({sheets:[{id:'sheet-A',revision:4,state:{gold:20}}]});
+  requests[3].resolve({sheets:[]});await second;
+  assert.equal(c.sheets[0].state.gold,15);
+});
+
 test('the gold input rejects decimals, negatives, and exponents and saves zero and positive integers', async () => {
   const { context: c, requests } = harness();
   const listeners = {};

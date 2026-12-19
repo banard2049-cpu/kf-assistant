@@ -159,6 +159,43 @@ function default_state(string $knightId='', string $player=''): array {
         'choices'=>(object)[],'choicesUnlocked'=>false,'successfulInvestigations'=>(object)[],'firstDeath'=>false,
     ];
 }
+// Both formats share the same knight schema. Missing legacy fields get
+// defaults, but malformed nested rows must never reach the shared roster.
+function validate_imported_sheet(stdClass $sheet, string $label): void {
+    $state = (array)$sheet;
+    $invalid = static fn(string $key) => respond(400, ['error'=>"$label 的 $key 格式无效"]);
+    foreach (['story','rapport','armory','saints','mercenaries'] as $key) {
+        if (!array_key_exists($key, $state)) continue;
+        if (!is_array($state[$key]) || !array_is_list($state[$key])) $invalid($key);
+        foreach ($state[$key] as $index => $entry) {
+            $path = "$key.$index";
+            if ($key === 'story') {
+                if (!$entry instanceof stdClass || !is_array($entry->investigations ?? null)) $invalid("故事章节 $path");
+                foreach ($entry->investigations as $i => $item) {
+                    if (!$item instanceof stdClass) $invalid("调查记录 $path.investigations.$i");
+                }
+            } elseif ($key === 'rapport') {
+                if (!$entry instanceof stdClass) $invalid("亲和力 $path");
+            } else {
+                if (!is_string($entry)) $invalid($path);
+                validate_value($path, $entry);
+            }
+        }
+    }
+    if (array_key_exists('virtues', $state)) {
+        if (!$state['virtues'] instanceof stdClass && $state['virtues'] !== []) $invalid('美德');
+        foreach ($state['virtues'] as $virtue) {
+            if (!$virtue instanceof stdClass || (isset($virtue->vice) && !is_array($virtue->vice))) $invalid('美德');
+        }
+    }
+    foreach (['choices','successfulInvestigations'] as $key) {
+        if (array_key_exists($key,$state) && !is_array($state[$key]) && !$state[$key] instanceof stdClass) $invalid($key);
+    }
+    if (isset($state['notes']) && !is_string($state['notes'])) $invalid('笔记');
+    foreach (['notes','bane','gold','leads','sigh'] as $key) {
+        if (array_key_exists($key,$state)) validate_value($key,$state[$key]);
+    }
+}
 function default_presentation_state(): array {
     return [
         'scene'=>'map','updatedAt'=>stamp(),'sourceClientId'=>'',
@@ -257,6 +294,10 @@ function public_aibp_display_state(mixed $module): ?array {
     $publicKeys=['monsterId','level','clashPhase','mobCount','aiDiscard','aiRemoved','bpDiscard','bpDamage','bpRemoved','activeAI','activeBP','mobTacticCard','lastMobWoundRank','mobActivations','activeMobActivationId','sheetTokens','sheetTraits','singleWounds','doubleWounds','conflictStatus','failureReason','conflictLocation','conflictType','conflictBoard','accursed'];
     $public=[];
     foreach($publicKeys as $key)if(array_key_exists($key,$battle))$public[$key]=$battle[$key];
+    $rogue = $battle['rogueBattle'] ?? null;
+    if (is_array($rogue) && !empty($rogue['id']) && !empty($rogue['slotId'])) {
+        $public['rogueBattle'] = ['id'=>$rogue['id'], 'slotId'=>$rogue['slotId']];
+    }
     if(is_array($public['conflictBoard']??null))unset($public['conflictBoard']['foolDeckOrder']);
     $public['bpTrack']=array_map(function($slot){
         if(!is_array($slot))return ['id'=>'','occupied'=>false,'revealed'=>false,'side'=>'face','markers'=>0,'markerTokens'=>(object)[]];
@@ -451,7 +492,39 @@ function public_user_settings(array $settings): array {
     $markers=normalize_story_markers($settings['storyMarkers']??[]);
     return ['storyMarkers'=>$markers?:new stdClass(),'passwords'=>normalize_password_records($settings['passwords']??[]),'jura'=>is_array($settings['jura']??null)?$settings['jura']:null];
 }
-function apply_user_settings_operations(array $settings, array $operations): array {
+// Runs inside the settings transaction, after operation-ID deduplication.
+function apply_jura_payments(PDO $db, string $userId, array $operation, mixed $current): void {
+    $payments = $operation['payments'];
+    if (!is_array($payments) || !array_is_list($payments) || !$payments || !array_key_exists('previousJura',$operation)) {
+        respond(400, ['error'=>'尤拉支付记录无效']);
+    }
+    $stale = static function () use ($db, $operation): never {
+        $db->exec('ROLLBACK');
+        respond(409, ['error'=>'骑士余额或尤拉记录已变化，本次支付未执行，请核对后重试', 'rejectedId'=>$operation['id']]);
+    };
+    if ($current !== $operation['previousJura']) $stale();
+    $seen = [];
+    $update = $db->prepare('UPDATE knight_sheets SET state_json=?, field_versions_json=?, revision=?, updated_at=? WHERE id=? AND user_id=?');
+    foreach ($payments as $payment) {
+        $id = $payment['sheetId'] ?? null;
+        $delta = $payment['delta'] ?? null;
+        if (!is_string($id) || isset($seen[$id]) || !is_int($delta) || !$delta || abs($delta)>20 || !is_int($payment['before'] ?? null)) {
+            respond(400, ['error'=>'尤拉支付金额无效']);
+        }
+        $seen[$id] = true;
+        $sheet = owned_sheet($db,$id,$userId);
+        if (!$sheet) $stale();
+        $state = json_decode($sheet['state_json'],true,512,JSON_THROW_ON_ERROR);
+        $balance = $payment['before'] + $delta;
+        if (($state['gold'] ?? 0) !== $payment['before'] || $balance < 0 || $balance > 99999) $stale();
+        $versions = json_decode($sheet['field_versions_json'],true,512,JSON_THROW_ON_ERROR);
+        $versions['gold'] = $revision = (int)$sheet['revision'] + 1;
+        $state['gold'] = $balance;
+        $update->execute([json_encode($state,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR),json_encode($versions),$revision,stamp(),$id,$userId]);
+    }
+}
+
+function apply_user_settings_operations(array $settings, array $operations, PDO $db, string $userId): array {
     $applied = is_array($settings['_appliedOperations'] ?? null) ? $settings['_appliedOperations'] : [];
     $markers = normalize_story_markers($settings['storyMarkers'] ?? []);
     $passwords = array_column(normalize_password_records($settings['passwords'] ?? []), null, 'id');
@@ -489,6 +562,7 @@ function apply_user_settings_operations(array $settings, array $operations): arr
                 break;
             case 'jura':
                 if ($value !== null && !is_array($value)) respond(400, ['error' => '尤拉记录无效']);
+                if (array_key_exists('payments',$operation)) apply_jura_payments($db,$userId,$operation,$jura);
                 $jura = $value;
                 break;
             case 'legacy':
@@ -779,6 +853,15 @@ function retain_active_aibp_history(PDO $db, string $activeCampaignId, string $u
                 $state['modules']['aibp']['history'] = [];
                 $changed = true;
             }
+            foreach (['encounters','rogueEncounters'] as $group) {
+                $entries = $state['modules']['aibp'][$group] ?? null;
+                if (!is_array($entries)) continue;
+                foreach ($entries as $key=>$entry) {
+                    if (empty($entry['history'])) continue;
+                    $state['modules']['aibp'][$group][$key]['history'] = [];
+                    $changed = true;
+                }
+            }
         }
         if ($changed) $update->execute([json_encode($state, JSON_UNESCAPED_UNICODE), stamp(), $other['id']]);
     }
@@ -796,7 +879,7 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
 try {
     if ($route === 'health') respond(200,['ok'=>true,'time'=>stamp()]);
-    if ($route === 'config') respond(200,['registration'=>$allowRegistration]);
+    if ($route === 'config') respond(200,['registration'=>$allowRegistration,'atomicJura'=>true]);
     if ($route === 'auth/me') respond(200,['user'=>user_from_session($db)]);
     if ($route === 'auth/register' && $method === 'POST') {
         if (!$allowRegistration) respond(403,['error'=>'服务器已关闭新用户注册']);
@@ -825,7 +908,7 @@ try {
         $db->exec('BEGIN IMMEDIATE');
         try{
             $settings=load_user_settings($db,$user['id']);
-            if($hasOperations)$settings=apply_user_settings_operations($settings,$data['operations']);
+            if($hasOperations)$settings=apply_user_settings_operations($settings,$data['operations'],$db,$user['id']);
             else{
                 if(array_key_exists('storyMarkers',$data))$settings['storyMarkers']=normalize_story_markers($data['storyMarkers']);
                 if(array_key_exists('passwords',$data))$settings['passwords']=normalize_password_records($data['passwords']);
@@ -905,6 +988,13 @@ try {
                     [$writePath, $versionPath, $selected] = resolve_map_clue_write($state, $versions, $op, $cluePath, $base);
                 } elseif ($path === 'modules.map' || ($versions[$path] ?? 0) > $base) {
                     $previous = get_path($state, $path);
+                    // Delta-only clue changes have their own versions. Two
+                    // snapshots of one round need an explicit choice.
+                    if ($path === 'modules.map' && ($versions[$path] ?? 0) > $base
+                        && map_state_round($previous) === map_state_round($incoming) && $previous !== $incoming) {
+                        $db->exec('ROLLBACK');
+                        respond(409,['error'=>'另一页面已更新本轮地图','mapRevision'=>(int)$row['revision']]);
+                    }
                     $choice = resolve_campaign_sync_conflict($path, $previous, $incoming, $versions, $base);
                     $selected = $choice['value'];
                     if (($versions[$path] ?? 0) > $base || $selected !== $incoming) {
@@ -991,6 +1081,7 @@ try {
             if (!is_string($knightId) || !isset($catalog[$knightId])) {
                 respond(400, ['error'=>'第 '.($index + 1).' 张骑士档案的内容或骑士身份无效']);
             }
+            validate_imported_sheet($sheetState, '第 '.($index+1).' 张骑士档案');
             $oldId = $sheet->id ?? '';
             if (!is_string($oldId) || ($oldId !== '' && isset($sheetMap[$oldId]))) {
                 respond(400, ['error'=>'第 '.($index + 1).' 张骑士档案的编号无效或重复']);
@@ -1028,13 +1119,15 @@ try {
         respond(201, ['id'=>$id]);
     }
     if ($route === 'sheet-import' && $method === 'POST') {
-        $data=request_data();
-        if(($data['format']??'')!=='kf-unified-knight'||($data['schemaVersion']??0)!==1||!is_array($data['sheet']??null))respond(400,['error'=>'只支持新版 KF 骑士档案（版本 1）']);
-        $payload=$data['sheet'];$incoming=$payload['state']??null;$catalog=knight_catalog();
-        if(!is_array($incoming))respond(400,['error'=>'骑士档案内容无效']);
+        $data=request_data(true);
+        if(($data['format']??'')!=='kf-unified-knight'||($data['schemaVersion']??0)!==1||!(($data['sheet']??null) instanceof stdClass))respond(400,['error'=>'只支持新版 KF 骑士档案（版本 1）']);
+        $payload=(array)$data['sheet'];$incoming=$payload['state']??null;$catalog=knight_catalog();
+        if(!$incoming instanceof stdClass)respond(400,['error'=>'骑士档案内容无效']);
+        validate_imported_sheet($incoming, '骑士档案');
+        $incoming=(array)$incoming;
+        if(!is_string($incoming['knightId']??null)||!is_string($incoming['player']??''))respond(400,['error'=>'骑士身份或玩家名称无效']);
         $knightId=(string)($incoming['knightId']??'');if(!isset($catalog[$knightId]))respond(400,['error'=>'导入文件包含无效的骑士身份']);
         $base=default_state($knightId,(string)($incoming['player']??''));foreach($incoming as $key=>$value)$base[$key]=$value;$incoming=$base;
-        $encoded=json_encode($incoming,JSON_UNESCAPED_UNICODE);if($encoded===false||strlen($encoded)>20000)respond(400,['error'=>'骑士档案内容过大']);
         $replaceId=(string)($data['replaceSheetId']??'');$existing=null;$q=$db->prepare('SELECT * FROM knight_sheets WHERE user_id=? AND deleted_at IS NULL');$q->execute([$user['id']]);
         foreach($q->fetchAll() as $row){$saved=json_decode($row['state_json'],true);if(is_array($saved)&&($saved['knightId']??'')===$knightId&&$row['id']===$replaceId){$existing=$row;break;}}
         $incoming['knight']=$catalog[$knightId];$title=unique_sheet_title($db,$user['id'],$payload['title']??$catalog[$knightId],$existing['id']??'');$time=stamp();

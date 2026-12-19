@@ -1175,6 +1175,7 @@
       battle,
       history: [],
       encounters: {},
+      rogueEncounters: {},
       updatedAt: Date.now()
     };
   }
@@ -1324,21 +1325,23 @@
     for (const id of [battle.activeAI, battle.activeBP].filter(Boolean)) {
       if (!cardById(monster, id)) throw new Error(`未知卡牌：${id}`);
     }
-    const encounters = {};
-    if (value.encounters && typeof value.encounters === "object") {
-      for (const [monsterId, encounter] of Object.entries(value.encounters)) {
+    const encounters = {}, rogueEncounters = {};
+    // Migrate older saves where a rogue fight occupied the ordinary monster slot.
+    for (const group of [value.encounters, value.rogueEncounters]) {
+      for (const [key, encounter] of Object.entries(group || {})) {
+        const monsterId = encounter?.battle?.monsterId || key;
         if (!monsterById(monsterId) || !encounter || typeof encounter !== "object") continue;
         const savedBattle = normalizeBattle({ ...(encounter.battle || {}), monsterId });
         validateBattleZones(savedBattle);
         const savedHistory = normalizeValidatedHistory(encounter.history, monsterId);
-        encounters[monsterId] = {
-          battle: savedBattle,
-          history: savedHistory
-        };
+        const entry = { battle: savedBattle, history: savedHistory };
+        const slot = savedBattle.rogueBattle?.slotId;
+        if (slot) rogueEncounters[slot] = entry;
+        else encounters[monsterId] = entry;
       }
     }
     const selectedMonsterId = monsterById(value.selectedMonsterId)?.id || battle.monsterId;
-    const selectedEncounter = encounters[selectedMonsterId];
+    const selectedEncounter = battle.rogueBattle?.slotId ? null : encounters[selectedMonsterId];
     const result = {
       version: VERSION,
       selectedMonsterId,
@@ -1346,15 +1349,10 @@
       history: selectedEncounter
         ? clone(selectedEncounter.history)
         : normalizeValidatedHistory(value.history, battle.monsterId),
-      encounters,
+      encounters, rogueEncounters,
       updatedAt: Date.now()
     };
-    if (!result.encounters[result.battle.monsterId]) {
-      result.encounters[result.battle.monsterId] = {
-        battle: clone(result.battle),
-        history: clone(result.history)
-      };
-    }
+    syncCurrentEncounter(result);
     return result;
   }
 
@@ -1443,14 +1441,54 @@
   let deckOrderVisible = state.battle.deckOrderVisible !== false;
   let activeScry = null;
 
-  function syncCurrentEncounter() {
-    if (!state.battle?.monsterId) return;
-    state.selectedMonsterId = state.battle.monsterId;
-    state.encounters ||= {};
-    state.encounters[state.battle.monsterId] = {
-      battle: clone(state.battle),
-      history: clone(state.history)
+  function syncCurrentEncounter(target = state) {
+    if (!target.battle?.monsterId) return;
+    target.selectedMonsterId = target.battle.monsterId;
+    const slot = target.battle.rogueBattle?.slotId;
+    const records = slot ? (target.rogueEncounters ||= {}) : (target.encounters ||= {});
+    records[slot || target.battle.monsterId] = { battle: clone(target.battle), history: clone(target.history) };
+  }
+
+  // The top level already holds the selected fight. Budget only the durable
+  // snapshot, keeping every live battle and preferring its most recent undo.
+  function serializeBattleSave(source) {
+    const snapshot = { ...source, encounters: { ...source.encounters }, rogueEncounters: { ...source.rogueEncounters } };
+    const slot = source.battle.rogueBattle?.slotId;
+    if (slot) delete snapshot.rogueEncounters[slot];
+    else delete snapshot.encounters[source.battle.monsterId];
+    const encode = () => JSON.stringify(snapshot);
+    const bytes = text => {
+      // PHP escapes slashes when applying the per-field byte limit.
+      const escaped = text.replaceAll("/", "\\/");
+      return typeof TextEncoder === "function" ? new TextEncoder().encode(escaped).length
+        : encodeURIComponent(escaped).replace(/%../g, "x").length;
     };
+    const raw = encode();
+    const budget = 1450000;
+    if (raw.length * 3 <= budget || bytes(raw) <= budget) return raw;
+    const inactive = [];
+    for (const group of [snapshot.encounters, snapshot.rogueEncounters]) {
+      for (const [id, entry] of Object.entries(group)) {
+        group[id] = { ...entry, history: [] };
+        inactive.push({ target: group[id], history: entry.history || [] });
+      }
+    }
+    snapshot.history = [];
+    let remaining = budget - bytes(encode());
+    const retain = (target, item) => {
+      const size = bytes(JSON.stringify(item)) + 1;
+      if (size > remaining) return false;
+      remaining -= size;
+      target.history.unshift(item);
+      return true;
+    };
+    for (let i = source.history.length - 1; i >= 0; --i) if (!retain(snapshot, source.history[i])) break;
+    for (let depth = 1; depth <= 30; depth++) {
+      for (const {target, history} of inactive) {
+        if (history.length >= depth && target.history.length === depth - 1) retain(target, history.at(-depth));
+      }
+    }
+    return encode();
   }
 
   function save(render = true, immediate = false) {
@@ -1475,13 +1513,28 @@
     clearTimeout(saveTimer);
     $("#saveStatus").textContent = "保存中…";
     const persist = () => {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      $("#saveStatus").textContent = "已保存";
+      saveTimer = null;
+      try {
+        localStorage.setItem(STORAGE_KEY, serializeBattleSave(state));
+        $("#saveStatus").textContent = "已保存";
+      } catch {
+        $("#saveStatus").textContent = "未保存";
+        toast("本机存储空间不足，请先导出当前冲突");
+      }
     };
     if (immediate) persist();
     else saveTimer = setTimeout(persist, 80);
     if (render) renderApp();
   }
+
+  function persistBattle() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    localStorage.setItem(STORAGE_KEY, serializeBattleSave(state));
+  }
+  if (window.KF_MODULE_BRIDGE) window.KF_MODULE_BRIDGE.persist = persistBattle;
+  window.addEventListener?.("pagehide", persistBattle);
 
   function remember() {
     state.history.push(clone(state.battle));
@@ -1666,7 +1719,7 @@
   }
 
   function selectMonster(monster) {
-    if (!monster || monster.id === state.battle.monsterId) return;
+    if (!monster || (monster.id === state.battle.monsterId && !state.battle.rogueBattle)) return;
     syncCurrentEncounter();
     const saved = state.encounters?.[monster.id];
     if (saved) {
@@ -6503,7 +6556,7 @@
   }
 
   function exportSave() {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const blob = new Blob([serializeBattleSave(state)], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = `kf-aibp-${state.battle.monsterId}-${new Date().toISOString().slice(0, 10)}.json`;
@@ -6525,6 +6578,12 @@
       || (Array.isArray(history) && history.every(battle => isBattle(battle, monsterId)));
     if (!isRecord(raw) || Number(raw.version) !== VERSION) throw new Error("只支持版本 10 的 AI/BP 冲突存档");
     const battle = Object.hasOwn(raw, "battle") ? raw.battle : raw;
+    if (Object.hasOwn(raw,"rogueEncounters") && (!isRecord(raw.rogueEncounters)
+        || !Object.entries(raw.rogueEncounters).every(([slot, entry]) =>
+          entry?.battle?.rogueBattle?.slotId === slot && isBattle(entry.battle,entry.battle.monsterId)
+          && isHistory(entry.history,entry.battle.monsterId)))) {
+      throw new Error("肉鸽冲突存档无效");
+    }
     if (!isBattle(battle, battle?.monsterId) || !isHistory(raw.history, battle.monsterId)
         || (Object.hasOwn(raw, "selectedMonsterId") && !monsterById(raw.selectedMonsterId))
         || (Object.hasOwn(raw, "encounters") && (!isRecord(raw.encounters)
@@ -6535,7 +6594,7 @@
     const candidate = validateState(raw);
     if (!Object.hasOwn(battle, "deckOrderVisible")) {
       candidate.battle.deckOrderVisible = deckOrderVisible;
-      candidate.encounters[candidate.battle.monsterId].battle.deckOrderVisible = deckOrderVisible;
+      syncCurrentEncounter(candidate);
     }
     return candidate;
   }
@@ -6549,7 +6608,7 @@
       deckOrderVisible = state.battle.deckOrderVisible !== false;
       try {
         renderApp();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        localStorage.setItem(STORAGE_KEY, serializeBattleSave(state));
       } catch (error) {
         state = previous;
         deckOrderVisible = previousDeckOrder;
@@ -6564,24 +6623,21 @@
     }
   }
 
-  $("#newBattle").addEventListener("click", () => {
-    if (!confirm("为当前怪物开始新冲突并清空它的现有进度？")) return;
+  function restartCurrentBattle() {
     const monster = monsterById(state.battle.monsterId);
+    const { rogueBattle, rogueStage, postgame, level } = state.battle;
     state.battle = emptyBattle(monster);
+    if (rogueBattle) Object.assign(state.battle, { rogueBattle, rogueStage, postgame, level });
     state.battle.deckOrderVisible = deckOrderVisible;
     state.history = [];
     initializeBattle(monster);
     save();
+  }
+  $("#newBattle").addEventListener("click", () => {
+    if (confirm("为当前怪物开始新冲突并清空它的现有进度？")) restartCurrentBattle();
   });
   $("#resetBattle").addEventListener("click", () => {
-    if (!confirm("重置只会删除当前怪物的冲突进度，确定继续？")) return;
-    const monster = monsterById(state.battle.monsterId);
-    delete state.encounters?.[monster.id];
-    state.battle = emptyBattle(monster);
-    state.battle.deckOrderVisible = deckOrderVisible;
-    state.history = [];
-    initializeBattle(monster);
-    save();
+    if (confirm("重置只会删除当前怪物的冲突进度，确定继续？")) restartCurrentBattle();
   });
   $("#exportSave").addEventListener("click", exportSave);
   $("#importSave").addEventListener("click", () => $("#importFile").click());
@@ -6610,9 +6666,16 @@
     if (!monster) return false;
     if (handoff.roguePath && (!handoff.id || !Array.isArray(handoff.rogueRoster))) return false;
     const slotId = handoff.slotId || "";
-    const saved = state.encounters[monster.id]?.battle;
-    if (handoff.roguePath && saved?.rogueBattle?.id === handoff.id && saved.rogueBattle.slotId === slotId) {
-      if (state.battle.monsterId !== monster.id) selectMonster(monster);
+    const saved = state.rogueEncounters?.[slotId];
+    if (handoff.roguePath && saved?.battle?.rogueBattle?.id === handoff.id && saved.battle.monsterId === monster.id) {
+      if (state.battle.rogueBattle?.id !== handoff.id || state.battle.rogueBattle?.slotId !== slotId) {
+        syncCurrentEncounter();
+        state.battle = normalizeBattle(clone(saved.battle));
+        state.history = clone(saved.history);
+        deckOrderVisible = state.battle.deckOrderVisible !== false;
+        mobMarkerAssetId = DEFAULT_MOB_MARKER_ASSET_IDS[monster.id] || "token-01";
+        save(true, true);
+      }
       return true;
     }
 
@@ -6653,9 +6716,10 @@
     initializeBattle(monsterById(state.battle.monsterId));
   }
   renderApp();
-  save(false);
+  save(false, true);
   if (window.KF_AIBP_TESTING) {
     window.KF_AIBP_TEST_API = {
+      serializeBattleSave,
       state: () => state,
       importSave,
       selectMonster: id => selectMonster(monsterById(id)),

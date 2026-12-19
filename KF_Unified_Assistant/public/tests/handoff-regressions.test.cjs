@@ -46,6 +46,15 @@ async function bridgeHarness(entries, { search = '', roguePath = null } = {}) {
   return { c, storage, setups, loadedBattle };
 }
 
+test('new and legacy requests routed to encounter cannot reset a normal conflict', async () => {
+  for (const request of [{source:'overview'}, {source:'map'}, {source:'map-wheel', appliedEncounter:true},
+    {source:'map-wheel', destination:'encounter'}]) {
+    const h = await bridgeHarness([['kfEncounterHandoff',JSON.stringify(normal(request))]]);
+    assert.deepEqual(h.setups, []);
+    assert.deepEqual(h.loadedBattle,{saved:true});
+  }
+});
+
 test('a new normal conflict wins over a consumed rogue handoff and keeps the campaign roster after reload', async () => {
   const h = await bridgeHarness([
     ['kfRogueHandoff', JSON.stringify(rogue({ appliedAibp: true }))],

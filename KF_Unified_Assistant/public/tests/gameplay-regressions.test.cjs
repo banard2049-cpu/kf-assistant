@@ -8,6 +8,11 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const mapSource = read('modules/map/app.js');
 const mapFunction = (name, next) => mapSource.slice(mapSource.indexOf(`  function ${name}(`), mapSource.indexOf(`\n\n  function ${next}(`));
 
+test('notes survive PHP sequential numeric keys and sparse positions',()=>{
+  const normalize=vm.runInNewContext(mapSource.slice(mapSource.indexOf('  function trackNoteText('),mapSource.indexOf('  function trackerValue('))+';normalizeTrackNotes',{TRACK_NOTE_MAX_LENGTH:60});
+  assert.deepEqual(plain(normalize({time:['A','B'],threat:['C'],curse:{3:'D'}})),{time:{0:'A',1:'B'},threat:{0:'C'},curse:{3:'D'}});
+});
+
 test('map imports check both kingdoms and their undo records before replacing the current map', async () => {
   const messages = [], writes = [];
   const c = vm.createContext({ messages, writes });

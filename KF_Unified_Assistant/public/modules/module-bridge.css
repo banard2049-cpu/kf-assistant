@@ -39,12 +39,12 @@ header.unified-topbar :is(.bridge-status,.save-status,.save-state,.status,#saveS
 }
 header.unified-topbar .unified-topbar-extra{order:4;flex:1 0 100%;min-width:0;overflow-x:auto}
 header.unified-topbar [hidden]{display:none}
-body[data-kf-module="map"] #exportButton,
-body[data-kf-module="map"] label.button.secondary,
-body[data-kf-module="encounter"] #exportSave,
-body[data-kf-module="encounter"] #importSave,
-body[data-kf-module="aibp"] #exportSave,
-body[data-kf-module="aibp"] #importSave{display:none!important}
+body[data-kf-module="map"]:not([data-sync-recovery]) #exportButton,
+body[data-kf-module="map"]:not([data-sync-recovery]) label.button.secondary,
+body[data-kf-module="encounter"]:not([data-sync-recovery]) #exportSave,
+body[data-kf-module="encounter"]:not([data-sync-recovery]) #importSave,
+body[data-kf-module="aibp"]:not([data-sync-recovery]) #exportSave,
+body[data-kf-module="aibp"]:not([data-sync-recovery]) #importSave{display:none!important}
 /* Fixed and sticky content follows the actual header height, including wrapped layouts. */
 #appView > header.unified-topbar{position:fixed}
 #appView .sidebar{top:var(--kf-topbar-height)}

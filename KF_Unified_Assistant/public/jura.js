@@ -169,7 +169,7 @@ const atlasMarkup=(image,name)=>{
 };
 const cardImageMarkup=card=>card.image?atlasMarkup(card.image,card.name):`<span class="jura-loadout-no-image">${escapeHtml(card.name)}</span>`;
 
-export function createJuraPanel({root,getState,getCampaignId=()=>"",save,notify,catalog:baseCatalog,getSheets=()=>[],adjustGold=null}) {
+export function createJuraPanel({root,getState,getCampaignId=()=>"",save,notify,catalog:baseCatalog,getSheets=()=>[],adjustGold=null,atomicPayments=()=>false}) {
   let undo=null,undoSaved=null,catalog=baseCatalog,lastCampaign=null,payerIds=[],payerInitialized=false,payerMenuOpen=false,loadoutName="";
   const get=()=>{catalog=juraCatalog(getState(),baseCatalog);return normalizeJura(getState(),catalog)};
   const sheets=()=>{
@@ -211,16 +211,16 @@ export function createJuraPanel({root,getState,getCampaignId=()=>"",save,notify,
         requireRule(plan,"所选记录表合计金钱不足。");
         next=applyJuraAction(before,{...action,payerGold:total},catalog);
         const paid=[];
-        try{for(const payment of plan){adjustGold(payment.sheetId,-payment.gold);paid.push(payment)}}
+        try{if(!atomicPayments())for(const payment of plan){adjustGold(payment.sheetId,-payment.gold);paid.push(payment)}}
         catch(error){for(const payment of paid)try{adjustGold(payment.sheetId,payment.gold)}catch{}throw error}
-        refund=paid;
+        refund=plan;
       } else {
         next=applyJuraAction(before,action,catalog);
       }
+      try{save(next,atomicPayments()&&refund?refund.map(p=>({sheetId:p.sheetId,delta:-p.gold})):null)}
+      catch(error){if(!atomicPayments())for(const payment of refund||[])try{adjustGold(payment.sheetId,payment.gold)}catch{}throw error}
       undo={state:before,refund};
       undoSaved=JSON.stringify(next);
-      try{save(next)}
-      catch(error){for(const payment of refund||[])try{adjustGold(payment.sheetId,payment.gold)}catch{}throw error}
       render(true);
       if(label)notify(label);
     } catch(error){render(true);notify(error.message)}
@@ -228,7 +228,7 @@ export function createJuraPanel({root,getState,getCampaignId=()=>"",save,notify,
   function setShards(value,syncField=false) {
     try {
       const before=copy(get()),next=applyJuraAction(before,{type:"resources",shards:value},catalog);
-      undo={state:before,refund:null};undoSaved=JSON.stringify(next);save(next);
+      save(next);undo={state:before,refund:null};undoSaved=JSON.stringify(next);
       const undoButton=root.querySelector?.("[data-jura-undo]");if(undoButton)undoButton.disabled=false;
       if(syncField){const input=root.querySelector?.("[data-jura-shards]");if(input)input.value=String(next.shards)}
       const minus=root.querySelector?.('[data-jura-shard-step="-1"]'),plus=root.querySelector?.('[data-jura-shard-step="1"]');
@@ -338,8 +338,8 @@ export function createJuraPanel({root,getState,getCampaignId=()=>"",save,notify,
       if(!undo||JSON.stringify(get())!==undoSaved)return notify("战役已更新，请刷新后继续。");
       const refunded=[];
       try{
-        for(const payment of undo.refund||[]){adjustGold(payment.sheetId,payment.gold);refunded.push(payment)}
-        save(undo.state);
+        if(!atomicPayments())for(const payment of undo.refund||[]){adjustGold(payment.sheetId,payment.gold);refunded.push(payment)}
+        save(undo.state,atomicPayments()&&undo.refund?undo.refund.map(p=>({sheetId:p.sheetId,delta:p.gold})):null);
         undo=null;undoSaved=null;render(true);notify("已撤销上一步尤拉操作");
       }catch(error){for(const payment of refunded)try{adjustGold(payment.sheetId,-payment.gold)}catch{};render(true);notify(error.message)}
       return;

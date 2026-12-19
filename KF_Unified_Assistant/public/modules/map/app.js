@@ -352,7 +352,8 @@
     const notes = { threat: {}, curse: {}, time: {} };
     for (const track of Object.keys(notes)) {
       const source = value?.[track];
-      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      // A PHP JSON round trip turns consecutive keys starting at 0 into a list.
+      if (!source || typeof source !== "object") continue;
       Object.entries(source).forEach(([position, text]) => {
         if (!/^\d+$/.test(position)) return;
         const note = trackNoteText(text);
@@ -628,7 +629,14 @@
 
   let state = readState();
   const normalizedInitialState = JSON.stringify(state);
-  if (localStorage.getItem(SAVE_KEY) !== normalizedInitialState) localStorage.setItem(SAVE_KEY, normalizedInitialState);
+  // PHP returns empty dictionaries as []. Restoring those dictionaries on
+  // load must not turn a second viewer into a concurrent map writer.
+  const comparableMap = value => JSON.stringify(value, (_, item) =>
+    Array.isArray(item) && !item.length ? {} : item);
+  if (localStorage.getItem(SAVE_KEY) !== normalizedInitialState &&
+      (!bootstrap?.serverState || comparableMap(bootstrap.serverState) !== comparableMap(state))) {
+    localStorage.setItem(SAVE_KEY, normalizedInitialState);
+  }
   let activeTool = STEP_TOOL[state.step] || (state.step === 3 ? "exploration" : "tile");
   let saveTimer = 0;
   let encounterNavigationTimer = 0;
@@ -887,6 +895,7 @@
       createdAt: Date.now(),
       campaignId: campaignId(),
       source: "map",
+      destination: "encounter",
       monsterId: marker.monsterId,
       monster: monster.name,
       level: encounterLevelFor(marker, current),
@@ -929,6 +938,7 @@
       createdAt: Date.now(),
       campaignId: campaignId(),
       source: "map-wheel",
+      destination: destination === "conflict" ? "aibp" : "encounter",
       monsterId,
       monster: monster.name,
       level: resolvedLevel,
@@ -1140,8 +1150,12 @@
 
   function save(shouldRender = false) {
     clearTimeout(saveTimer);
+    saveTimer = 0;
     if (shouldRender) localStorage.setItem(SAVE_KEY, JSON.stringify(state));
-    else saveTimer = setTimeout(() => localStorage.setItem(SAVE_KEY, JSON.stringify(state)), 80);
+    else saveTimer = setTimeout(() => {
+      saveTimer = 0;
+      localStorage.setItem(SAVE_KEY, JSON.stringify(state));
+    }, 80);
     if (shouldRender) {
       render();
       window.KF_MODULE_BRIDGE?.flush?.();
@@ -1503,7 +1517,7 @@
       current.scrollLeft = board.scrollLeft;
       current.scrollTop = board.scrollTop;
       updateZoomControls();
-      save();
+      // Auto-focus is recomputed from this screen's dimensions on each render.
     };
     const distance = Math.hypot(end.left - start.left, end.top - start.top);
     const zoomMoves = Math.abs(end.zoom - start.zoom) >= .002;
@@ -3743,7 +3757,7 @@
     board.addEventListener("scroll", () => {
       current.scrollLeft = board.scrollLeft;
       current.scrollTop = board.scrollTop;
-      save();
+      if (!current.autoFocus) save();
     });
     board.addEventListener("pointerdown", event => {
       const token = event.target.closest("[data-map-token]");
@@ -5169,16 +5183,18 @@
     if (kingdomChanged || wheelSynced) save(true);
   });
 
+  function canLoadMap(map) {
+    return [5, 6, 7, SAVE_VERSION].includes(map?.version) && !!map.maps?.SK && !!map.maps?.POS && !!DATA.maps[map.kingdom];
+  }
   addEventListener("kf:module-state", event => {
     const incoming = event.detail;
-    if (!incoming || typeof incoming !== "object" || ![5, 6, 7, SAVE_VERSION].includes(incoming.version)) return;
+    if (!canLoadMap(incoming)) return;
     let replacement;
     try {
       replacement = JSON.parse(JSON.stringify(incoming));
     } catch {
       return;
     }
-    if (!replacement.maps?.SK || !replacement.maps?.POS || !DATA.maps[replacement.kingdom]) return;
     replacement.version = SAVE_VERSION;
     applySavedTileRegionCorrections(replacement);
     normalizeSavedMapState(replacement);
@@ -5187,6 +5203,7 @@
       replacement.mainKnightId = "";
     }
     clearTimeout(saveTimer);
+    saveTimer = 0;
     state = replacement;
     activeTool = STEP_TOOL[state.step] || (state.step === 3 ? "exploration" : "tile");
     pendingEncounterAutoStart = false;
@@ -5197,6 +5214,14 @@
     toast(updateMessage);
   });
 
+  function persistMap() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    localStorage.setItem(SAVE_KEY, JSON.stringify(state));
+  }
+  if (window.KF_MODULE_BRIDGE) Object.assign(window.KF_MODULE_BRIDGE, { persist: persistMap, canLoadMap });
+  addEventListener("pagehide", persistMap);
   const completedEncounterConsumed = consumeCompletedEncounter();
   const initialWheelSynced = syncDistrictWheelFromUpstream();
   if (completedEncounterConsumed) activeTool = STEP_TOOL[state.step] || activeTool;
